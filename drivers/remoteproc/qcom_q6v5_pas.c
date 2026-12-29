@@ -373,7 +373,8 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 		regulator_disable(pas->cx_supply);
 	clk_disable_unprepare(pas->aggre2_clk);
 	clk_disable_unprepare(pas->xo);
-	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
+	if (pas->pas_id != 12) /* SM8150 SLPI keeps lcx/lmx voted on (qcom,keep-proxy-regs-on) */
+		qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
 }
 
 static int qcom_pas_stop(struct rproc *rproc)
@@ -402,6 +403,8 @@ static int qcom_pas_stop(struct rproc *rproc)
 	handover = qcom_q6v5_unprepare(&pas->q6v5);
 	if (handover)
 		qcom_pas_handover(&pas->q6v5);
+	if (pas->pas_id == 12)
+		qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
 
 	if (pas->smem_host_id)
 		ret = qcom_smem_bust_hwspin_lock_by_host(pas->smem_host_id);
@@ -714,6 +717,8 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	}
 
 	rproc->auto_boot = desc->auto_boot;
+	if (desc->pas_id == 4 || desc->pas_id == 12)
+		rproc->recovery_disabled = true;
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;

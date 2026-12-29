@@ -158,6 +158,28 @@ int qcom_scm_shm_bridge_delete(u64 handle);
 int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
 int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 			      void *rsp, size_t rsp_size);
+int qcom_scm_qseecom_register_listener(u32 listener_id, void *sb_buf,
+				       size_t sb_len);
+int qcom_scm_qseecom_deregister_listener(u32 listener_id);
+int qcom_scm_qseecom_app_send_cb(u32 app_id, void *req, size_t req_size,
+				 void *rsp, size_t rsp_size,
+				 int (*listener_cb)(u32 listener_id, void *ctx),
+				 void *ctx);
+int qcom_scm_qseecom_app_send_whitelist_cb(u32 app_id, void *req, size_t req_size,
+					   void *rsp, size_t rsp_size,
+					   void *sgl, size_t sgl_size,
+					   int (*listener_cb)(u32 listener_id, void *ctx),
+					   void *ctx);
+int qcom_scm_qseecom_app_load_cb(u32 mdt_len, u32 img_len, void *img_buf,
+				 u32 *app_id,
+				 int (*listener_cb)(u32 listener_id, void *ctx),
+				 void *ctx);
+int qcom_scm_qseecom_app_unload_cb(u32 app_id,
+				   int (*listener_cb)(u32 listener_id, void *ctx),
+				   void *ctx);
+int qcom_scm_qseecom_rpmb_check_cb(u32 *rpmb_status,
+				   int (*listener_cb)(u32 listener_id, void *ctx),
+				   void *ctx);
 
 #else /* CONFIG_QCOM_QSEECOM */
 

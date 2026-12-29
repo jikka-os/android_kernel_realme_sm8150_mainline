@@ -290,6 +290,7 @@ struct ufs_qcom_host {
 	u32 phy_gear;
 
 	bool esi_enabled;
+	bool phy_powered_on;
 };
 
 struct ufs_qcom_drvdata {

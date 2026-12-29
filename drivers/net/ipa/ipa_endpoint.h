@@ -22,7 +22,7 @@ struct ipa_gsi_endpoint_data;
 /* Non-zero granularity of counter used to implement aggregation timeout */
 #define IPA_AGGR_GRANULARITY		500	/* microseconds */
 
-#define IPA_MTU			ETH_DATA_LEN
+#define IPA_MTU			2000
 
 enum ipa_endpoint_name {
 	IPA_ENDPOINT_AP_COMMAND_TX,

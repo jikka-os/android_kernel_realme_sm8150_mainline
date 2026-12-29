@@ -614,6 +614,10 @@ exit:
 
 int ath10k_wow_init(struct ath10k *ar)
 {
+	/* WCN3990 (SNOC) WoW WMI times out on s2idle suspend and wedges QMI on resume */
+	if (ar->hif.bus == ATH10K_BUS_SNOC)
+		return 0;
+
 	if (!test_bit(ATH10K_FW_FEATURE_WOWLAN_SUPPORT,
 		      ar->running_fw->fw_file.fw_features))
 		return 0;

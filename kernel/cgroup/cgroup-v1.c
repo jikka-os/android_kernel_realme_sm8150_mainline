@@ -961,6 +961,13 @@ int cgroup1_parse_param(struct fs_context *fc, struct fs_parameter *param)
 			ctx->subsys_mask |= (1 << i);
 			return 0;
 		}
+		/* Android API 28/29 vendor compat: accept legacy 'schedtune' mount as named hierarchy */
+		if (!strcmp(param->key, "schedtune")) {
+			ctx->none = true;
+			kfree(ctx->name);
+			ctx->name = kstrdup("schedtune", GFP_KERNEL);
+			return 0;
+		}
 		return invalfc(fc, "Unknown subsys name '%s'", param->key);
 	}
 	if (opt < 0)

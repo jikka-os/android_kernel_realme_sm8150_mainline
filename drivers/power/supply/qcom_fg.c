@@ -101,6 +101,80 @@ struct qcom_fg_chip {
 	spinlock_t sram_request_lock;
 	spinlock_t sram_rw_lock;
 	int sram_requests;
+
+	int cool_down;
+	int mmi_charging_enable;
+	int cycle_count;
+};
+
+static ssize_t cycle_count_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_fg_chip *chip = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", chip->cycle_count);
+}
+static DEVICE_ATTR_RO(cycle_count);
+
+static ssize_t cool_down_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_fg_chip *chip = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", chip->cool_down);
+}
+
+static ssize_t cool_down_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_fg_chip *chip = power_supply_get_drvdata(psy);
+	int val;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+	chip->cool_down = val;
+	return count;
+}
+static DEVICE_ATTR_RW(cool_down);
+
+static ssize_t mmi_charging_enable_show(struct device *dev,
+					struct device_attribute *attr,
+					char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_fg_chip *chip = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", chip->mmi_charging_enable);
+}
+
+static ssize_t mmi_charging_enable_store(struct device *dev,
+					 struct device_attribute *attr,
+					 const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_fg_chip *chip = power_supply_get_drvdata(psy);
+	int val;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+	chip->mmi_charging_enable = val ? 1 : 0;
+	return count;
+}
+static DEVICE_ATTR_RW(mmi_charging_enable);
+
+static struct attribute *qcom_fg_extra_attrs[] = {
+	&dev_attr_cycle_count.attr,
+	&dev_attr_cool_down.attr,
+	&dev_attr_mmi_charging_enable.attr,
+	NULL,
+};
+
+static const struct attribute_group qcom_fg_extra_attr_group = {
+	.attrs = qcom_fg_extra_attrs,
 };
 
 /************************
@@ -977,7 +1051,7 @@ static int qcom_fg_get_property(struct power_supply *psy,
 }
 
 static const struct power_supply_desc batt_psy_desc = {
-	.name = "qcom-battery",
+	.name = "battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = qcom_fg_props,
 	.num_properties = ARRAY_SIZE(qcom_fg_props),
@@ -1223,6 +1297,7 @@ static int qcom_fg_probe(struct platform_device *pdev)
 
 	supply_config.drv_data = chip;
 
+	chip->mmi_charging_enable = 1;
 	chip->batt_psy = devm_power_supply_register(chip->dev, &batt_psy_desc,
 						    &supply_config);
 	if (IS_ERR(chip->batt_psy)) {
@@ -1230,6 +1305,9 @@ static int qcom_fg_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "Failed to register battery\n");
 		return PTR_ERR(chip->batt_psy);
 	}
+
+	if (sysfs_create_group(&chip->batt_psy->dev.kobj, &qcom_fg_extra_attr_group))
+		dev_warn(chip->dev, "Failed to create extra battery sysfs attrs\n");
 
 	platform_set_drvdata(pdev, chip);
 

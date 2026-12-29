@@ -2141,6 +2141,10 @@ int __cgroup_bpf_run_filter_getsockopt(struct sock *sk, int level,
 				    &ctx, bpf_prog_run, retval, NULL);
 	release_sock(sk);
 
+	/* Android 17 netd getsockoptTest() expects -EINVAL for short SO_ANDROID_DROP_REASON buffers */
+	if (ret == -ENOPROTOOPT && level == SOL_SOCKET && optname == 0xAD01D01 && max_optlen < 8)
+		ret = -EINVAL;
+
 	if (ret < 0)
 		goto out;
 

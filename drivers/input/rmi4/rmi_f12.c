@@ -26,12 +26,28 @@ enum rmi_f12_object_type {
 #define F12_DATA1_BYTES_PER_OBJ			8
 #define RMI_F12_QUERY_RESOLUTION		29
 
+/* Synaptics S3706 offscreen gesture detection constants */
+#define S3706_DTAP_DETECT			0x03
+#define S3706_SWIPE_DETECT			0x07
+#define S3706_CIRCLE_DETECT			0x08
+#define S3706_VEE_DETECT			0x0a
+#define S3706_UNICODE_DETECT			0x0b
+#define S3706_GESTURE_START_KEY			246
+
+extern int jikka_tp_get_gesture_mask(void);
+extern void jikka_tp_register_screen_cb(void (*cb)(bool screen_off, void *data), void *data);
+
 struct f12_data {
 	struct rmi_2d_sensor sensor;
 	struct rmi_2d_sensor_platform_data sensor_pdata;
 	bool has_dribble;
 
 	u16 data_addr;
+	u16 data4_addr;
+	u16 ctrl20_addr;
+	u16 ctrl27_addr;
+	u16 f51_data_addr;
+	bool in_gesture_mode;
 
 	struct rmi_register_descriptor query_reg_desc;
 	struct rmi_register_descriptor control_reg_desc;
@@ -218,6 +234,113 @@ static void rmi_f12_process_objects(struct f12_data *f12, u8 *data1, int size)
 		rmi_2d_sensor_abs_report(sensor, &sensor->objs[i], i);
 }
 
+static void rmi_f12_screen_cb(bool screen_off, void *data)
+{
+	struct rmi_function *fn = data;
+	struct f12_data *f12 = dev_get_drvdata(&fn->dev);
+	struct rmi_device *rmi_dev = fn->rmi_dev;
+	u8 buf[3] = { 0 };
+	int mask = jikka_tp_get_gesture_mask();
+
+	if (!f12->ctrl20_addr)
+		return;
+
+	if (screen_off) {
+		if (!mask)
+			return;
+		if (rmi_read_block(rmi_dev, f12->ctrl20_addr, buf, 3) == 0) {
+			buf[2] |= 0x02;
+			rmi_write_block(rmi_dev, f12->ctrl20_addr, buf, 3);
+		}
+		if (f12->ctrl27_addr) {
+			u8 gmask = 0xef;
+
+			rmi_write_block(rmi_dev, f12->ctrl27_addr, &gmask, 1);
+		}
+		f12->in_gesture_mode = true;
+		dev_info(&fn->dev, "rmi_f12: offscreen gesture mode ON (mask=0x%x)\n", mask);
+	} else {
+		if (f12->in_gesture_mode) {
+			if (rmi_read_block(rmi_dev, f12->ctrl20_addr, buf, 3) == 0) {
+				buf[2] &= ~0x02;
+				rmi_write_block(rmi_dev, f12->ctrl20_addr, buf, 3);
+			}
+			f12->in_gesture_mode = false;
+			dev_info(&fn->dev, "rmi_f12: offscreen gesture mode OFF\n");
+		}
+	}
+}
+
+static void rmi_f12_handle_gesture(struct rmi_function *fn, struct f12_data *f12)
+{
+	struct rmi_device *rmi_dev = fn->rmi_dev;
+	struct input_dev *input = f12->sensor.input;
+	u8 gbuf[5] = { 0 };
+	u8 cbuf[25] = { 0 };
+	int gtype = 0;
+	int keycode = 0;
+	int mask = jikka_tp_get_gesture_mask();
+
+	if (!f12->data4_addr || !input)
+		return;
+
+	if (rmi_read_block(rmi_dev, f12->data4_addr, gbuf, sizeof(gbuf)) < 0)
+		return;
+
+	if (f12->f51_data_addr)
+		rmi_read_block(rmi_dev, f12->f51_data_addr, cbuf, sizeof(cbuf));
+
+	switch (gbuf[0]) {
+	case S3706_DTAP_DETECT:
+		gtype = 1; /* kGestureDoubleTap */
+		break;
+	case S3706_SWIPE_DETECT:
+		if (cbuf[24] == 0x41)
+			gtype = 8; /* LeftToRight */
+		else if (cbuf[24] == 0x42)
+			gtype = 9; /* RightToLeft */
+		else if (cbuf[24] == 0x44)
+			gtype = 10; /* UpToDown */
+		else if (cbuf[24] == 0x48)
+			gtype = 11; /* DownToUp */
+		else if (cbuf[24] == 0x80)
+			gtype = 7; /* DoubleSwipe */
+		break;
+	case S3706_CIRCLE_DETECT:
+		gtype = 6; /* Circle */
+		break;
+	case S3706_VEE_DETECT:
+		if (gbuf[2] == 0x01)
+			gtype = 3; /* DownVee */
+		else if (gbuf[2] == 0x02)
+			gtype = 2; /* UpVee */
+		else if (gbuf[2] == 0x04)
+			gtype = 5; /* RightVee */
+		else if (gbuf[2] == 0x08)
+			gtype = 4; /* LeftVee */
+		break;
+	case S3706_UNICODE_DETECT:
+		if (gbuf[2] == 0x77 && gbuf[3] == 0x00)
+			gtype = 13; /* W */
+		else if (gbuf[2] == 0x6d && gbuf[3] == 0x00)
+			gtype = 12; /* M */
+		break;
+	default:
+		return;
+	}
+
+	if (!gtype || !(mask & BIT(gtype)))
+		return;
+
+	keycode = (gtype == 1) ? KEY_WAKEUP : (S3706_GESTURE_START_KEY + gtype);
+	dev_info(&fn->dev, "rmi_f12: offscreen gesture sign=0x%02x type=%d -> key=%d\n",
+		 gbuf[0], gtype, keycode);
+	input_report_key(input, keycode, 1);
+	input_sync(input);
+	input_report_key(input, keycode, 0);
+	input_sync(input);
+}
+
 static irqreturn_t rmi_f12_attention(int irq, void *ctx)
 {
 	int retval;
@@ -227,6 +350,11 @@ static irqreturn_t rmi_f12_attention(int irq, void *ctx)
 	struct f12_data *f12 = dev_get_drvdata(&fn->dev);
 	struct rmi_2d_sensor *sensor = &f12->sensor;
 	int valid_bytes = sensor->pkt_size;
+
+	if (f12->in_gesture_mode) {
+		rmi_f12_handle_gesture(fn, f12);
+		return IRQ_HANDLED;
+	}
 
 	if (drvdata->attn_data.data) {
 		if (sensor->attn_size > drvdata->attn_data.size)
@@ -481,8 +609,10 @@ static int rmi_f12_probe(struct rmi_function *fn)
 		data_offset += item->reg_size;
 
 	item = rmi_get_register_desc_item(&f12->data_reg_desc, 4);
-	if (item && !drvdata->attn_data.data)
+	if (item && !drvdata->attn_data.data) {
+		f12->data4_addr = f12->data_addr + data_offset;
 		data_offset += item->reg_size;
+	}
 
 	item = rmi_get_register_desc_item(&f12->data_reg_desc, 5);
 	if (item) {
@@ -559,6 +689,32 @@ static int rmi_f12_probe(struct rmi_function *fn)
 	ret = rmi_2d_sensor_configure_input(fn, sensor);
 	if (ret)
 		return ret;
+
+	/* Locate F12_CTRL20, F12_CTRL27, and Page 4 F51 for S3706 offscreen gestures */
+	if (rmi_get_register_desc_item(&f12->control_reg_desc, 20))
+		f12->ctrl20_addr = fn->fd.control_base_addr +
+			rmi_register_desc_calc_reg_offset(&f12->control_reg_desc, 20);
+	if (rmi_get_register_desc_item(&f12->control_reg_desc, 27))
+		f12->ctrl27_addr = fn->fd.control_base_addr +
+			rmi_register_desc_calc_reg_offset(&f12->control_reg_desc, 27);
+	for (u16 addr = 0x04e9; addr > 0x0405; addr -= 6) {
+		u8 pdt[6] = { 0 };
+
+		if (rmi_read_block(rmi_dev, addr, pdt, sizeof(pdt)) < 0 || pdt[5] == 0)
+			break;
+		if (pdt[5] == 0x51) {
+			f12->f51_data_addr = 0x0400 | pdt[3];
+			break;
+		}
+	}
+	if (sensor->input) {
+		input_set_capability(sensor->input, EV_KEY, KEY_WAKEUP);
+		for (int k = S3706_GESTURE_START_KEY + 2; k <= S3706_GESTURE_START_KEY + 13; k++)
+			input_set_capability(sensor->input, EV_KEY, k);
+	}
+	jikka_tp_register_screen_cb(rmi_f12_screen_cb, fn);
+	dev_info(&fn->dev, "rmi_f12: gestures ready data4=0x%x ctrl20=0x%x ctrl27=0x%x f51=0x%x\n",
+		 f12->data4_addr, f12->ctrl20_addr, f12->ctrl27_addr, f12->f51_data_addr);
 
 	return 0;
 }

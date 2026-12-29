@@ -99,12 +99,18 @@ enum qcom_scm_qseecom_tz_owner {
 enum qcom_scm_qseecom_tz_svc {
 	QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER	= 0,
 	QSEECOM_TZ_SVC_APP_MGR			= 1,
+	QSEECOM_TZ_SVC_LISTENER			= 2,
+	QSEECOM_TZ_SVC_RPMB			= 4,
 	QSEECOM_TZ_SVC_INFO			= 6,
 };
 
 enum qcom_scm_qseecom_tz_cmd_app {
 	QSEECOM_TZ_CMD_APP_SEND			= 1,
+	QSEECOM_TZ_CMD_APP_START		= 1,
+	QSEECOM_TZ_CMD_APP_SHUTDOWN		= 2,
 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
+	QSEECOM_TZ_CMD_RPMB_CHECK_PROV_STATUS	= 3,
+	QSEECOM_TZ_CMD_APP_SEND_WHITELIST	= 6,
 };
 
 enum qcom_scm_qseecom_tz_cmd_info {
@@ -1985,6 +1991,242 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
+
+int qcom_scm_qseecom_register_listener(u32 listener_id, void *sb_buf,
+				       size_t sb_len)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int status;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = 2; /* TZ_SVC_LISTENER */
+	desc.cmd = 1; /* TZ_OS_REGISTER_LISTENER_ID */
+	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL);
+	desc.args[0] = listener_id;
+	desc.args[1] = qcom_tzmem_to_phys(sb_buf);
+	desc.args[2] = sb_len;
+
+	status = qcom_scm_qseecom_call(&desc, &res);
+	if (status)
+		return status;
+
+	return res.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_register_listener);
+
+int qcom_scm_qseecom_deregister_listener(u32 listener_id)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int status;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = 2; /* TZ_SVC_LISTENER */
+	desc.cmd = 2; /* TZ_OS_DEREGISTER_LISTENER_ID */
+	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
+	desc.args[0] = listener_id;
+
+	status = qcom_scm_qseecom_call(&desc, &res);
+	if (status)
+		return status;
+
+	return res.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_deregister_listener);
+
+static int qcom_scm_qseecom_call_cb(const struct qcom_scm_desc *desc,
+				    struct qcom_scm_qseecom_resp *res,
+				    int (*listener_cb)(u32 listener_id, void *ctx),
+				    void *ctx)
+{
+	int status;
+
+	mutex_lock(&qcom_scm_qseecom_call_lock);
+	status = __qcom_scm_qseecom_call(desc, res);
+
+	while (!status &&
+	       (res->result == QSEECOM_RESULT_INCOMPLETE ||
+		res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER) &&
+	       res->resp_type == QSEECOM_SCM_RES_QSEOS_LISTENER_ID) {
+		u32 listener_id = (u32)res->data;
+		int cb_ret = -ENOENT;
+		struct qcom_scm_desc resp_desc = {};
+
+		mutex_unlock(&qcom_scm_qseecom_call_lock);
+		if (listener_cb)
+			cb_ret = listener_cb(listener_id, ctx);
+		mutex_lock(&qcom_scm_qseecom_call_lock);
+
+		resp_desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+		resp_desc.svc = QSEECOM_TZ_SVC_LISTENER;
+		resp_desc.cmd = 3; /* TZ_OS_LISTENER_RESPONSE_HANDLER_ID */
+		resp_desc.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_VAL);
+		resp_desc.args[0] = listener_id;
+		resp_desc.args[1] = cb_ret;
+		memset(res, 0, sizeof(*res));
+		status = __qcom_scm_qseecom_call(&resp_desc, res);
+	}
+
+	mutex_unlock(&qcom_scm_qseecom_call_lock);
+	return status;
+}
+
+int qcom_scm_qseecom_app_send_cb(u32 app_id, void *req, size_t req_size,
+				 void *rsp, size_t rsp_size,
+				 int (*listener_cb)(u32 listener_id, void *ctx),
+				 void *ctx)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int status;
+
+	desc.owner = QSEECOM_TZ_OWNER_TZ_APPS;
+	desc.svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER;
+	desc.cmd = QSEECOM_TZ_CMD_APP_SEND;
+	desc.arginfo = QCOM_SCM_ARGS(5, QCOM_SCM_VAL,
+				     QCOM_SCM_RW, QCOM_SCM_VAL,
+				     QCOM_SCM_RW, QCOM_SCM_VAL);
+	desc.args[0] = app_id;
+	desc.args[1] = qcom_tzmem_to_phys(req);
+	desc.args[2] = req_size;
+	desc.args[3] = qcom_tzmem_to_phys(rsp);
+	desc.args[4] = rsp_size;
+
+	status = qcom_scm_qseecom_call_cb(&desc, &res, listener_cb, ctx);
+	if (status)
+		return status;
+
+	if (res.result != QSEECOM_RESULT_SUCCESS) {
+		dev_warn(__scm->dev, "qseecom_app_send_cb: app=%u res=%lld type=0x%llx data=0x%llx\n",
+			 app_id, res.result, res.resp_type, res.data);
+		return -EIO;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send_cb);
+
+int qcom_scm_qseecom_app_send_whitelist_cb(u32 app_id, void *req, size_t req_size,
+					   void *rsp, size_t rsp_size,
+					   void *sgl, size_t sgl_size,
+					   int (*listener_cb)(u32 listener_id, void *ctx),
+					   void *ctx)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int status;
+
+	desc.owner = QSEECOM_TZ_OWNER_TZ_APPS;
+	desc.svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER;
+	desc.cmd = QSEECOM_TZ_CMD_APP_SEND_WHITELIST;
+	desc.arginfo = QCOM_SCM_ARGS(7, QCOM_SCM_VAL,
+				     QCOM_SCM_RW, QCOM_SCM_VAL,
+				     QCOM_SCM_RW, QCOM_SCM_VAL,
+				     QCOM_SCM_RW, QCOM_SCM_VAL);
+	desc.args[0] = app_id;
+	desc.args[1] = qcom_tzmem_to_phys(req);
+	desc.args[2] = req_size;
+	desc.args[3] = qcom_tzmem_to_phys(rsp);
+	desc.args[4] = rsp_size;
+	desc.args[5] = qcom_tzmem_to_phys(sgl);
+	desc.args[6] = sgl_size;
+
+	status = qcom_scm_qseecom_call_cb(&desc, &res, listener_cb, ctx);
+	if (status)
+		return status;
+
+	if (res.result != QSEECOM_RESULT_SUCCESS) {
+		dev_warn(__scm->dev, "qseecom_app_send_whitelist_cb: app=%u res=%lld type=0x%llx data=0x%llx\n",
+			 app_id, res.result, res.resp_type, res.data);
+		return -EIO;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send_whitelist_cb);
+
+int qcom_scm_qseecom_app_load_cb(u32 mdt_len, u32 img_len, void *img_buf,
+				 u32 *app_id,
+				 int (*listener_cb)(u32 listener_id, void *ctx),
+				 void *ctx)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int status;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
+	desc.cmd = QSEECOM_TZ_CMD_APP_START;
+	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL);
+	desc.args[0] = mdt_len;
+	desc.args[1] = img_len;
+	desc.args[2] = qcom_tzmem_to_phys(img_buf);
+
+	status = qcom_scm_qseecom_call_cb(&desc, &res, listener_cb, ctx);
+	if (status)
+		return status;
+
+	if (res.result != QSEECOM_RESULT_SUCCESS) {
+		dev_warn(__scm->dev, "qseecom_app_load_cb: mdt=%u img=%u res=%lld type=0x%llx data=0x%llx\n",
+			 mdt_len, img_len, res.result, res.resp_type, res.data);
+		return -EIO;
+	}
+
+	*app_id = (u32)res.data;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_load_cb);
+
+int qcom_scm_qseecom_app_unload_cb(u32 app_id,
+				   int (*listener_cb)(u32 listener_id, void *ctx),
+				   void *ctx)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int status;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
+	desc.cmd = QSEECOM_TZ_CMD_APP_SHUTDOWN;
+	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
+	desc.args[0] = app_id;
+
+	status = qcom_scm_qseecom_call_cb(&desc, &res, listener_cb, ctx);
+	if (status)
+		return status;
+
+	if (res.result != QSEECOM_RESULT_SUCCESS) {
+		dev_warn(__scm->dev, "qseecom_app_unload_cb: app=%u res=%lld\n",
+			 app_id, res.result);
+		return -EIO;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_unload_cb);
+
+int qcom_scm_qseecom_rpmb_check_cb(u32 *rpmb_status,
+				   int (*listener_cb)(u32 listener_id, void *ctx),
+				   void *ctx)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int status;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_RPMB;
+	desc.cmd = QSEECOM_TZ_CMD_RPMB_CHECK_PROV_STATUS;
+	desc.arginfo = QCOM_SCM_ARGS(0);
+
+	status = qcom_scm_qseecom_call_cb(&desc, &res, listener_cb, ctx);
+	if (status)
+		return status;
+
+	*rpmb_status = (u32)res.result;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_rpmb_check_cb);
 
 /*
  * We do not yet support re-entrant calls via the qseecom interface. To prevent

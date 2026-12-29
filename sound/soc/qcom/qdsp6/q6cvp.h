@@ -1,0 +1,27 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _Q6_CVP_H
+#define _Q6_CVP_H
+
+#include "q6voice.h"
+
+#define VSS_IVOCPROC_TOPOLOGY_ID_NONE		0x00010F70
+#define VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS	0x00010F71
+#define VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS_V2	0x00010F89
+#define VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT	0x00010F77
+
+struct q6voice_session;
+
+struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
+					     u16 tx_port, u16 rx_port,
+					     u32 tx_topo, u32 rx_topo);
+struct q6voice_session *q6cvp_session_create_v3(enum q6voice_path_type path,
+						u16 tx_port, u16 rx_port,
+						u32 tx_topo, u32 rx_topo);
+int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx);
+int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx);
+int q6cvp_topology_commit(struct q6voice_session *cvp);
+int q6cvp_enable(struct q6voice_session *cvp, bool enable);
+int q6cvp_set_rx_volume(struct q6voice_session *cvp, u32 step, u16 ramp_ms);
+int q6cvp_set_mute(struct q6voice_session *cvp, bool is_tx, bool mute, u16 ramp_ms);
+
+#endif /* _Q6_CVP_H */

@@ -9140,6 +9140,124 @@ static struct ufs_hba_variant_params ufs_hba_vps = {
 	.ondemand_data.downdifferential	= 5,
 };
 
+#define UFS_IOCTL_QUERY 0x5388
+
+struct ufs_ioctl_query_data_compat {
+	u32 opcode;
+	u8 idn;
+	u16 buf_size;
+	u8 buffer[];
+};
+
+static int ufshcd_query_ioctl_compat(struct ufs_hba *hba, u8 lun,
+				     void __user *buffer)
+{
+	struct ufs_ioctl_query_data_compat *ioctl_data;
+	int err = 0;
+	int length = 0;
+	void *data_ptr = NULL;
+	bool flag = false;
+	u32 att = 0;
+	u8 *desc = NULL;
+	u8 index = 0;
+
+	ioctl_data = kzalloc(sizeof(*ioctl_data), GFP_KERNEL);
+	if (!ioctl_data)
+		return -ENOMEM;
+
+	if (copy_from_user(ioctl_data, buffer, sizeof(*ioctl_data))) {
+		err = -EFAULT;
+		goto out_free;
+	}
+
+	switch (ioctl_data->opcode) {
+	case UPIU_QUERY_OPCODE_READ_DESC:
+		switch (ioctl_data->idn) {
+		case QUERY_DESC_IDN_DEVICE:
+		case QUERY_DESC_IDN_CONFIGURATION:
+		case QUERY_DESC_IDN_INTERCONNECT:
+		case QUERY_DESC_IDN_GEOMETRY:
+		case QUERY_DESC_IDN_POWER:
+		case QUERY_DESC_IDN_HEALTH:
+			index = 0;
+			break;
+		case QUERY_DESC_IDN_UNIT:
+			index = lun;
+			break;
+		default:
+			err = -EINVAL;
+			goto out_free;
+		}
+		length = min_t(int, QUERY_DESC_MAX_SIZE, ioctl_data->buf_size);
+		if (length <= 0) {
+			err = -EINVAL;
+			goto out_free;
+		}
+		desc = kzalloc(length, GFP_KERNEL);
+		if (!desc) {
+			err = -ENOMEM;
+			goto out_free;
+		}
+		err = ufshcd_query_descriptor_retry(hba, ioctl_data->opcode,
+						    ioctl_data->idn, index, 0,
+						    desc, &length);
+		if (err)
+			goto out_free;
+		ioctl_data->buf_size = min_t(int, ioctl_data->buf_size, length);
+		data_ptr = desc;
+		break;
+	case UPIU_QUERY_OPCODE_READ_ATTR:
+		index = (ioctl_data->idn == QUERY_ATTR_IDN_DYN_CAP_NEEDED ||
+			 ioctl_data->idn == QUERY_ATTR_IDN_CORR_PRG_BLK_NUM) ? lun : 0;
+		err = ufshcd_query_attr(hba, ioctl_data->opcode,
+					ioctl_data->idn, index, 0, &att);
+		if (err)
+			goto out_free;
+		ioctl_data->buf_size = sizeof(u32);
+		data_ptr = &att;
+		break;
+	case UPIU_QUERY_OPCODE_READ_FLAG:
+		err = ufshcd_query_flag_retry(hba, ioctl_data->opcode,
+					      ioctl_data->idn, 0, &flag);
+		if (err)
+			goto out_free;
+		ioctl_data->buf_size = 1;
+		data_ptr = &flag;
+		break;
+	default:
+		err = -EINVAL;
+		goto out_free;
+	}
+
+	if (copy_to_user(buffer, ioctl_data, sizeof(*ioctl_data)) ||
+	    copy_to_user((u8 __user *)buffer + sizeof(*ioctl_data),
+			 data_ptr, ioctl_data->buf_size))
+		err = -EFAULT;
+
+out_free:
+	kfree(desc);
+	kfree(ioctl_data);
+	return err;
+}
+
+static int ufshcd_ioctl(struct scsi_device *dev, unsigned int cmd,
+			void __user *buffer)
+{
+	struct ufs_hba *hba = shost_priv(dev->host);
+	int err;
+
+	if (cmd != UFS_IOCTL_QUERY)
+		return -ENOIOCTLCMD;
+	if (!buffer)
+		return -EINVAL;
+
+	ufshcd_rpm_get_sync(hba);
+	err = ufshcd_query_ioctl_compat(hba, ufshcd_scsi_to_upiu_lun(dev->lun),
+					buffer);
+	ufshcd_rpm_put_sync(hba);
+	return err;
+}
+
 static const struct scsi_host_template ufshcd_driver_template = {
 	.module			= THIS_MODULE,
 	.name			= UFSHCD,
@@ -9147,6 +9265,7 @@ static const struct scsi_host_template ufshcd_driver_template = {
 	.map_queues		= ufshcd_map_queues,
 	.queuecommand		= ufshcd_queuecommand,
 	.mq_poll		= ufshcd_poll,
+	.ioctl			= ufshcd_ioctl,
 	.sdev_init		= ufshcd_sdev_init,
 	.sdev_configure		= ufshcd_sdev_configure,
 	.sdev_destroy		= ufshcd_sdev_destroy,

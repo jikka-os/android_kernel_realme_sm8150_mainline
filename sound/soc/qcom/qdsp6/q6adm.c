@@ -45,6 +45,7 @@ struct q6copp {
 	int channels;
 	int app_type;
 	int acdb_id;
+	int open_cnt;
 
 	struct aprv2_ibasic_rsp_result_t result;
 	struct kref refcount;
@@ -306,11 +307,14 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 	spin_lock_irqsave(&adm->copps_list_lock, flags);
 
 	list_for_each_entry(c, &adm->copps_list, node) {
-		if ((port_id == c->afe_port) && (topology == c->topology) &&
+		if ((c->open_cnt > 0) &&
+		    (port_id == c->afe_port) && (topology == c->topology) &&
 		    (mode == c->mode) && (rate == c->rate) &&
 		    (bit_width == c->bit_width) && (app_type == c->app_type)) {
 			ret = c;
+			c->open_cnt++;
 			kref_get(&c->refcount);
+			break;
 		}
 	}
 	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
@@ -412,6 +416,7 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
 
 	kref_init(&copp->refcount);
+	copp->open_cnt = 1;
 	copp->topology = topology;
 	copp->mode = perf_mode;
 	copp->rate = rate;
@@ -568,17 +573,26 @@ EXPORT_SYMBOL_GPL(q6adm_matrix_map);
 int q6adm_close(struct device *dev, struct q6copp *copp)
 {
 	struct q6adm *adm = dev_get_drvdata(dev->parent);
+	unsigned long flags;
+	bool last_user = false;
 	int ret = 0;
 
-	ret = q6adm_device_close(adm, copp, copp->afe_port, copp->copp_idx);
-	if (ret < 0) {
-		dev_err(adm->dev, "Failed to close copp %d\n", ret);
-		return ret;
+	spin_lock_irqsave(&adm->copps_list_lock, flags);
+	if (copp->open_cnt > 0)
+		copp->open_cnt--;
+	if (copp->open_cnt == 0)
+		last_user = true;
+	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
+
+	if (last_user) {
+		ret = q6adm_device_close(adm, copp, copp->afe_port, copp->copp_idx);
+		if (ret < 0)
+			dev_err(adm->dev, "Failed to close copp %d\n", ret);
 	}
 
 	kref_put(&copp->refcount, q6adm_free_copp);
 
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(q6adm_close);
 

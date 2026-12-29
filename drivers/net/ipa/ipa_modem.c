@@ -212,10 +212,97 @@ void ipa_modem_skb_rx(struct net_device *netdev, struct sk_buff *skb)
 	}
 }
 
+/* Minimal QTI RMNET_IOCTL_EXTENDED compat for Android netmgrd over mainline IPA */
+#define RMNET_IOCTL_EXTENDED			0x000089FD
+#define RMNET_IOCTL_GET_SUPPORTED_FEATURES	0x0000
+#define RMNET_IOCTL_SET_MRU			0x0001
+#define RMNET_IOCTL_GET_MRU			0x0002
+#define RMNET_IOCTL_GET_EPID			0x0003
+#define RMNET_IOCTL_GET_DRIVER_NAME		0x0004
+#define RMNET_IOCTL_ADD_MUX_CHANNEL		0x0005
+#define RMNET_IOCTL_SET_EGRESS_DATA_FORMAT	0x0006
+#define RMNET_IOCTL_SET_INGRESS_DATA_FORMAT	0x0007
+#define RMNET_IOCTL_SET_AGGREGATION_COUNT	0x0008
+#define RMNET_IOCTL_GET_AGGREGATION_COUNT	0x0009
+#define RMNET_IOCTL_SET_AGGREGATION_SIZE	0x000A
+#define RMNET_IOCTL_GET_AGGREGATION_SIZE	0x000B
+#define RMNET_IOCTL_GET_EP_PAIR			0x0010
+#define RMNET_IOCTL_GET_SG_SUPPORT		0x0017
+#define RMNET_IOCTL_SET_OFFLOAD			0x0018
+
+struct ipa_rmnet_ioctl_ext {
+	u32 extended_ioctl;
+	union {
+		u32 data;
+		char if_name[IFNAMSIZ];
+		struct {
+			u32 mux_id;
+			char vchannel_name[IFNAMSIZ];
+		} rmnet_mux_val;
+		struct {
+			u32 consumer_pipe_num;
+			u32 producer_pipe_num;
+		} ipa_ep_pair;
+		u8 raw[32];
+	} u;
+};
+
+static int ipa_modem_siocdevprivate(struct net_device *netdev,
+				    struct ifreq *ifr, void __user *data,
+				    int cmd)
+{
+	struct ipa_priv *priv = netdev_priv(netdev);
+	struct ipa_rmnet_ioctl_ext ext;
+
+	if (cmd != RMNET_IOCTL_EXTENDED)
+		return 0;
+
+	if (!data || copy_from_user(&ext, data, sizeof(ext)))
+		return -EFAULT;
+
+	switch (ext.extended_ioctl) {
+	case RMNET_IOCTL_GET_EP_PAIR:
+		ext.u.ipa_ep_pair.producer_pipe_num =
+			priv->rx ? priv->rx->endpoint_id : 11;
+		ext.u.ipa_ep_pair.consumer_pipe_num =
+			priv->tx ? priv->tx->endpoint_id : 2;
+		break;
+	case RMNET_IOCTL_GET_EPID:
+		ext.u.data = 1;
+		break;
+	case RMNET_IOCTL_GET_DRIVER_NAME:
+		strscpy(ext.u.if_name, "rmnet_ipa", sizeof(ext.u.if_name));
+		break;
+	case RMNET_IOCTL_GET_SUPPORTED_FEATURES:
+		ext.u.data = 0x7f;
+		break;
+	case RMNET_IOCTL_GET_SG_SUPPORT:
+		ext.u.data = 1;
+		break;
+	case RMNET_IOCTL_GET_MRU:
+		ext.u.data = netdev->mtu;
+		break;
+	case RMNET_IOCTL_GET_AGGREGATION_COUNT:
+		ext.u.data = 31;
+		break;
+	case RMNET_IOCTL_GET_AGGREGATION_SIZE:
+		ext.u.data = 16384;
+		break;
+	default:
+		return 0;
+	}
+
+	if (copy_to_user(data, &ext, sizeof(ext)))
+		return -EFAULT;
+
+	return 0;
+}
+
 static const struct net_device_ops ipa_modem_ops = {
-	.ndo_open	= ipa_open,
-	.ndo_stop	= ipa_stop,
-	.ndo_start_xmit	= ipa_start_xmit,
+	.ndo_open		= ipa_open,
+	.ndo_stop		= ipa_stop,
+	.ndo_start_xmit		= ipa_start_xmit,
+	.ndo_siocdevprivate	= ipa_modem_siocdevprivate,
 };
 
 /** ipa_modem_netdev_setup() - netdev setup function for the modem */

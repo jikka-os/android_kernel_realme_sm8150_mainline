@@ -1031,14 +1031,14 @@ static const struct camss_subdev_resources csid_res_845[] = {
 				"vfe0_cphy_rx", "csi0",
 				"csi0_src" },
 		.clock_rate = { { 0 },
-				{ 384000000 },
+				{ 400000000 },
 				{ 80000000 },
 				{ 0 },
-				{ 19200000, 100000000, 320000000, 404000000, 480000000, 600000000 },
-				{ 320000000 },
+				{ 480000000, 600000000 },
+				{ 600000000 },
 				{ 0 },
-				{ 19200000, 75000000, 384000000, 538666667 },
-				{ 384000000 } },
+				{ 384000000, 538666667 },
+				{ 538666667 } },
 		.reg = { "csid0" },
 		.interrupt = { "csid0" },
 		.csid = {
@@ -1056,14 +1056,14 @@ static const struct camss_subdev_resources csid_res_845[] = {
 				"vfe1_cphy_rx", "csi1",
 				"csi1_src" },
 		.clock_rate = { { 0 },
-				{ 384000000 },
+				{ 400000000 },
 				{ 80000000 },
 				{ 0 },
-				{ 19200000, 100000000, 320000000, 404000000, 480000000, 600000000 },
-				{ 320000000 },
+				{ 480000000, 600000000 },
+				{ 600000000 },
 				{ 0 },
-				{ 19200000, 75000000, 384000000, 538666667 },
-				{ 384000000 } },
+				{ 384000000, 538666667 },
+				{ 538666667 } },
 		.reg = { "csid1" },
 		.interrupt = { "csid1" },
 		.csid = {
@@ -1081,14 +1081,14 @@ static const struct camss_subdev_resources csid_res_845[] = {
 				"vfe_lite_cphy_rx", "csi2",
 				"csi2_src" },
 		.clock_rate = { { 0 },
-				{ 384000000 },
+				{ 400000000 },
 				{ 80000000 },
 				{ 0 },
-				{ 19200000, 100000000, 320000000, 404000000, 480000000, 600000000 },
-				{ 320000000 },
+				{ 480000000, 600000000 },
+				{ 600000000 },
 				{ 0 },
-				{ 19200000, 75000000, 384000000, 538666667 },
-				{ 384000000 } },
+				{ 384000000, 538666667 },
+				{ 538666667 } },
 		.reg = { "csid2" },
 		.interrupt = { "csid2" },
 		.csid = {
@@ -2804,6 +2804,8 @@ int camss_enable_clocks(int nclocks, struct camss_clock *clock,
 	int i;
 
 	for (i = 0; i < nclocks; i++) {
+		if (clock[i].nfreqs == 1 && clock[i].freq[0])
+			clk_set_rate(clock[i].clk, clock[i].freq[0]);
 		ret = clk_prepare_enable(clock[i].clk);
 		if (ret) {
 			dev_err(dev, "clock enable failed: %d\n", ret);
@@ -3775,6 +3777,111 @@ static const struct camss_resources sdm670_resources = {
 	.link_entities = camss_link_entities
 };
 
+static const struct resources_icc icc_res_sm8150[] = {
+	{
+		.name = "cam_ahb",
+		.icc_bw_tbl.avg = 38400,
+		.icc_bw_tbl.peak = 76800,
+	},
+	{
+		.name = "cam_hf_0_mnoc",
+		.icc_bw_tbl.avg = 2097152,
+		.icc_bw_tbl.peak = 2097152,
+	},
+	{
+		.name = "cam_sf_0_mnoc",
+		.icc_bw_tbl.avg = 0,
+		.icc_bw_tbl.peak = 2097152,
+	},
+};
+
+static const struct camss_subdev_resources vfe_res_8150[] = {
+	/* VFE0 */
+	{
+		.regulators = {},
+		.clock = { "cam_hf_axi", "cam_sf_axi", "camnoc_axi", "cpas_ahb",
+			   "slow_ahb_src", "soc_ahb", "vfe0", "vfe0_axi",
+			   "vfe0_src", "csi0", "csi0_src" },
+		.clock_rate = { { 0 }, { 0 }, { 400000000 }, { 0 },
+				{ 80000000 }, { 0 },
+				{ 480000000, 600000000 },
+				{ 0 }, { 600000000 },
+				{ 384000000, 538666667 },
+				{ 538666667 } },
+		.reg = { "vfe0" },
+		.interrupt = { "vfe0" },
+		.vfe = {
+			.line_num = 4,
+			.pd_name = "ife0",
+			.has_pd = true,
+			.hw_ops = &vfe_ops_170,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+
+	/* VFE1 */
+	{
+		.regulators = {},
+		.clock = { "cam_hf_axi", "cam_sf_axi", "camnoc_axi", "cpas_ahb",
+			   "slow_ahb_src", "soc_ahb", "vfe1", "vfe1_axi",
+			   "vfe1_src", "csi1", "csi1_src" },
+		.clock_rate = { { 0 }, { 0 }, { 400000000 }, { 0 },
+				{ 80000000 }, { 0 },
+				{ 480000000, 600000000 },
+				{ 0 }, { 600000000 },
+				{ 384000000, 538666667 },
+				{ 538666667 } },
+		.reg = { "vfe1" },
+		.interrupt = { "vfe1" },
+		.vfe = {
+			.line_num = 4,
+			.pd_name = "ife1",
+			.has_pd = true,
+			.hw_ops = &vfe_ops_170,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+
+	/* VFE-lite */
+	{
+		.regulators = {},
+		.clock = { "cam_hf_axi", "cam_sf_axi", "camnoc_axi", "cpas_ahb",
+			   "slow_ahb_src", "soc_ahb", "vfe_lite",
+			   "vfe_lite_src", "csi2", "csi2_src" },
+		.clock_rate = { { 0 }, { 0 }, { 0 }, { 0 },
+				{ 80000000 }, { 0 },
+				{ 19200000, 100000000, 320000000, 404000000, 480000000, 600000000 },
+				{ 320000000 },
+				{ 19200000, 75000000, 384000000, 538666667 },
+				{ 384000000 } },
+		.reg = { "vfe_lite" },
+		.interrupt = { "vfe_lite" },
+		.vfe = {
+			.is_lite = true,
+			.line_num = 4,
+			.hw_ops = &vfe_ops_170,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	}
+};
+
+static const struct camss_resources sm8150_resources = {
+	.version = CAMSS_845,
+	.pd_name = "top",
+	.csiphy_res = csiphy_res_845,
+	.csid_res = csid_res_845,
+	.vfe_res = vfe_res_8150,
+	.icc_res = icc_res_sm8150,
+	.icc_path_num = ARRAY_SIZE(icc_res_sm8150),
+	.csiphy_num = ARRAY_SIZE(csiphy_res_845),
+	.csid_num = ARRAY_SIZE(csid_res_845),
+	.vfe_num = ARRAY_SIZE(vfe_res_8150),
+	.link_entities = camss_link_entities
+};
+
 static const struct camss_resources sdm845_resources = {
 	.version = CAMSS_845,
 	.pd_name = "top",
@@ -3869,6 +3976,7 @@ static const struct of_device_id camss_dt_match[] = {
 	{ .compatible = "qcom,sdm660-camss", .data = &sdm660_resources },
 	{ .compatible = "qcom,sdm670-camss", .data = &sdm670_resources },
 	{ .compatible = "qcom,sdm845-camss", .data = &sdm845_resources },
+	{ .compatible = "qcom,sm8150-camss", .data = &sm8150_resources },
 	{ .compatible = "qcom,sm8250-camss", .data = &sm8250_resources },
 	{ .compatible = "qcom,sm8550-camss", .data = &sm8550_resources },
 	{ .compatible = "qcom,x1e80100-camss", .data = &x1e80100_resources },

@@ -231,11 +231,20 @@ void hci_send_to_sock(struct hci_dev *hdev, struct sk_buff *skb)
 		} else if (hci_pi(sk)->channel == HCI_CHANNEL_USER) {
 			if (!bt_cb(skb)->incoming)
 				continue;
+			if (test_bit(HCI_INIT, &hdev->flags) ||
+			    hci_dev_test_flag(hdev, HCI_SETUP))
+				continue;
 			if (hci_skb_pkt_type(skb) != HCI_EVENT_PKT &&
 			    hci_skb_pkt_type(skb) != HCI_ACLDATA_PKT &&
 			    hci_skb_pkt_type(skb) != HCI_SCODATA_PKT &&
 			    hci_skb_pkt_type(skb) != HCI_ISODATA_PKT &&
 			    hci_skb_pkt_type(skb) != HCI_DRV_PKT)
+				continue;
+			/* Drop synthetic QCA firmware-download CC (0xfc00) */
+			if (hci_skb_pkt_type(skb) == HCI_EVENT_PKT &&
+			    skb->len >= 5 &&
+			    skb->data[0] == HCI_EV_CMD_COMPLETE &&
+			    skb->data[3] == 0x00 && skb->data[4] == 0xfc)
 				continue;
 		} else {
 			/* Don't send frame to other channel types */
@@ -1331,6 +1340,10 @@ static int hci_sock_bind(struct socket *sock, struct sockaddr *addr,
 				goto done;
 			}
 		}
+
+		/* Drain any lingering setup events before exposing user channel */
+		flush_work(&hdev->rx_work);
+		skb_queue_purge(&hdev->rx_q);
 
 		hci_pi(sk)->channel = haddr.hci_channel;
 

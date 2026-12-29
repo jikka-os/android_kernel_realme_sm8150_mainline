@@ -3,9 +3,14 @@
 
 #include <linux/unaligned.h>
 #include <linux/acpi.h>
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
+#include <linux/regulator/consumer.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-event.h>
@@ -138,6 +143,18 @@ struct imx319 {
 
 	/* True if the device has been identified */
 	bool identified;
+
+	/* Optional DT power/clock/reset resources */
+	struct clk *xclk;
+	struct gpio_desc *reset_gpio;
+	struct regulator_bulk_data supplies[3];
+	bool dt_power;
+};
+
+static const char * const imx319_supply_names[] = {
+	"vana",
+	"vdig",
+	"vddio",
 };
 
 static const struct imx319_reg imx319_global_regs[] = {
@@ -2382,6 +2399,62 @@ out_err:
 	return NULL;
 }
 
+static int imx319_power_on(struct device *dev)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct imx319 *imx319 = to_imx319(sd);
+	int ret;
+
+	if (!imx319->dt_power)
+		return 0;
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(imx319->supplies), imx319->supplies);
+	if (ret) {
+		dev_err(dev, "failed to enable regulators: %d\n", ret);
+		return ret;
+	}
+
+	if (imx319->xclk) {
+		ret = clk_set_rate(imx319->xclk, IMX319_EXT_CLK);
+		if (ret)
+			dev_warn(dev, "failed to set xclk rate: %d\n", ret);
+		ret = clk_prepare_enable(imx319->xclk);
+		if (ret) {
+			dev_err(dev, "failed to enable xclk: %d\n", ret);
+			regulator_bulk_disable(ARRAY_SIZE(imx319->supplies), imx319->supplies);
+			return ret;
+		}
+	}
+
+	if (imx319->reset_gpio) {
+		gpiod_set_value_cansleep(imx319->reset_gpio, 0);
+		usleep_range(1000, 2000);
+		gpiod_set_value_cansleep(imx319->reset_gpio, 1);
+		usleep_range(5000, 10000);
+	} else {
+		usleep_range(5000, 10000);
+	}
+
+	return 0;
+}
+
+static int imx319_power_off(struct device *dev)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct imx319 *imx319 = to_imx319(sd);
+
+	if (!imx319->dt_power)
+		return 0;
+
+	if (imx319->reset_gpio)
+		gpiod_set_value_cansleep(imx319->reset_gpio, 0);
+	if (imx319->xclk)
+		clk_disable_unprepare(imx319->xclk);
+	regulator_bulk_disable(ARRAY_SIZE(imx319->supplies), imx319->supplies);
+
+	return 0;
+}
+
 static int imx319_probe(struct i2c_client *client)
 {
 	struct imx319 *imx319;
@@ -2397,13 +2470,55 @@ static int imx319_probe(struct i2c_client *client)
 	/* Initialize subdev */
 	v4l2_i2c_subdev_init(&imx319->sd, client, &imx319_subdev_ops);
 
-	full_power = acpi_dev_state_d0(&client->dev);
-	if (full_power) {
-		/* Check module identity */
+	if (client->dev.of_node) {
+		unsigned int i;
+
+		imx319->dt_power = true;
+		for (i = 0; i < ARRAY_SIZE(imx319->supplies); i++)
+			imx319->supplies[i].supply = imx319_supply_names[i];
+
+		ret = devm_regulator_bulk_get(&client->dev,
+					      ARRAY_SIZE(imx319->supplies),
+					      imx319->supplies);
+		if (ret) {
+			dev_err(&client->dev, "failed to get regulators: %d\n", ret);
+			goto error_probe;
+		}
+
+		imx319->xclk = devm_clk_get_optional(&client->dev, NULL);
+		if (IS_ERR(imx319->xclk)) {
+			ret = PTR_ERR(imx319->xclk);
+			goto error_probe;
+		}
+
+		imx319->reset_gpio = devm_gpiod_get_optional(&client->dev, "reset",
+							     GPIOD_OUT_LOW);
+		if (IS_ERR(imx319->reset_gpio)) {
+			ret = PTR_ERR(imx319->reset_gpio);
+			goto error_probe;
+		}
+
+		ret = imx319_power_on(&client->dev);
+		if (ret)
+			goto error_probe;
+
 		ret = imx319_identify_module(imx319);
 		if (ret) {
-			dev_err(&client->dev, "failed to find sensor: %d", ret);
+			dev_err(&client->dev, "failed to find sensor: %d\n", ret);
+			imx319_power_off(&client->dev);
 			goto error_probe;
+		}
+		dev_info(&client->dev, "imx319 identified OK (chip_id=0x0319)\n");
+		full_power = true;
+	} else {
+		full_power = acpi_dev_state_d0(&client->dev);
+		if (full_power) {
+			/* Check module identity */
+			ret = imx319_identify_module(imx319);
+			if (ret) {
+				dev_err(&client->dev, "failed to find sensor: %d", ret);
+				goto error_probe;
+			}
 		}
 	}
 
@@ -2482,6 +2597,16 @@ static void imx319_remove(struct i2c_client *client)
 	mutex_destroy(&imx319->mutex);
 }
 
+static const struct dev_pm_ops imx319_pm_ops = {
+	SET_RUNTIME_PM_OPS(imx319_power_off, imx319_power_on, NULL)
+};
+
+static const struct of_device_id imx319_of_match[] = {
+	{ .compatible = "sony,imx319" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, imx319_of_match);
+
 static const struct acpi_device_id imx319_acpi_ids[] __maybe_unused = {
 	{ "SONY319A" },
 	{ /* sentinel */ }
@@ -2491,6 +2616,8 @@ MODULE_DEVICE_TABLE(acpi, imx319_acpi_ids);
 static struct i2c_driver imx319_i2c_driver = {
 	.driver = {
 		.name = "imx319",
+		.pm = &imx319_pm_ops,
+		.of_match_table = imx319_of_match,
 		.acpi_match_table = ACPI_PTR(imx319_acpi_ids),
 	},
 	.probe = imx319_probe,

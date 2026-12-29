@@ -183,6 +183,8 @@ static void __csid_configure_rx(struct csid_device *csid,
 	val = (lane_cnt - 1) << CSI2_RX_CFG0_NUM_ACTIVE_LANES;
 	val |= phy->lane_assign << CSI2_RX_CFG0_DL0_INPUT_SEL;
 	val |= phy->csiphy_id << CSI2_RX_CFG0_PHY_NUM_SEL;
+	if (lane_cnt == 3)
+		val |= 1 << CSI2_RX_CFG0_PHY_TYPE_SEL; /* 3-trio MIPI C-PHY */
 	writel_relaxed(val, csid->base + CSID_CSI2_RX_CFG0);
 
 	val = 1 << CSI2_RX_CFG1_PACKET_ECC_CORRECTION_EN;
@@ -326,6 +328,12 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
 	struct csid_testgen_config *tg = &csid->testgen;
 	u8 i;
+	if (!enable && csid->phy.lane_cnt == 3)
+		dev_info(csid->camss->dev, "CSID%d C-PHY stop: RX_IRQ=0x%x RDI0_IRQ=0x%x TOP_IRQ=0x%x\n",
+			 csid->id,
+			 readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS),
+			 readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(0)),
+			 readl_relaxed(csid->base + CSID_TOP_IRQ_STATUS));
 	/* Loop through all enabled VCs and configure stream for each */
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
 		if (csid->phy.en_vc & BIT(i)) {
@@ -367,7 +375,9 @@ static irqreturn_t csid_isr(int irq, void *dev)
 	val = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
 	writel_relaxed(val, csid->base + CSID_CSI2_RX_IRQ_CLEAR);
 
-	/* Read and clear IRQ status for each enabled RDI channel */
+	if (csid->phy.lane_cnt == 3 && val)
+		dev_info_ratelimited(csid->camss->dev, "CSID%d C-PHY RX_IRQ=0x%x\n",
+				     csid->id, val);
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
 		if (csid->phy.en_vc & BIT(i)) {
 			val = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(i));

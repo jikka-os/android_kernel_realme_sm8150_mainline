@@ -783,6 +783,62 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 static void socinfo_debugfs_exit(struct qcom_socinfo *qcom_socinfo) {  }
 #endif /* CONFIG_DEBUG_FS */
 
+static u32 socinfo_hw_plat;
+static u32 socinfo_hw_plat_subtype;
+static u32 socinfo_plat_ver;
+
+static const char * const socinfo_hw_plat_names[] = {
+	[0] = "Unknown", [1] = "Surf", [2] = "FFA", [3] = "Fluid",
+	[4] = "SVLTE_FFA", [5] = "SLVTE_SURF", [7] = "MDM_MTP_NO_DISPLAY",
+	[8] = "MTP", [9] = "Liquid", [10] = "Dragon", [11] = "QRD",
+	[21] = "RCM", [24] = "SBC", [25] = "ADP", [31] = "HDK", [34] = "IDP",
+};
+
+static ssize_t hw_platform_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	const char *name = "Unknown";
+
+	if (socinfo_hw_plat < ARRAY_SIZE(socinfo_hw_plat_names) &&
+	    socinfo_hw_plat_names[socinfo_hw_plat])
+		name = socinfo_hw_plat_names[socinfo_hw_plat];
+	return sysfs_emit(buf, "%s\n", name);
+}
+static DEVICE_ATTR_RO(hw_platform);
+
+static ssize_t platform_subtype_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%s\n", socinfo_hw_plat_subtype ? "Custom" : "Unknown");
+}
+static DEVICE_ATTR_RO(platform_subtype);
+
+static ssize_t platform_subtype_id_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", socinfo_hw_plat_subtype);
+}
+static DEVICE_ATTR_RO(platform_subtype_id);
+
+static ssize_t platform_version_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", socinfo_plat_ver);
+}
+static DEVICE_ATTR_RO(platform_version);
+
+static struct attribute *qcom_socinfo_custom_attrs[] = {
+	&dev_attr_hw_platform.attr,
+	&dev_attr_platform_subtype.attr,
+	&dev_attr_platform_subtype_id.attr,
+	&dev_attr_platform_version.attr,
+	NULL,
+};
+
+static const struct attribute_group qcom_socinfo_custom_group = {
+	.attrs = qcom_socinfo_custom_attrs,
+};
+
 static int qcom_socinfo_probe(struct platform_device *pdev)
 {
 	struct qcom_socinfo *qs;
@@ -800,6 +856,13 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 	if (!qs)
 		return -ENOMEM;
 
+	if (offsetofend(struct socinfo, hw_plat) <= item_size)
+		socinfo_hw_plat = le32_to_cpu(info->hw_plat);
+	if (offsetofend(struct socinfo, plat_ver) <= item_size)
+		socinfo_plat_ver = le32_to_cpu(info->plat_ver);
+	if (offsetofend(struct socinfo, hw_plat_subtype) <= item_size)
+		socinfo_hw_plat_subtype = le32_to_cpu(info->hw_plat_subtype);
+
 	qs->attr.family = "Snapdragon";
 	qs->attr.machine = socinfo_machine(&pdev->dev,
 					   le32_to_cpu(info->id));
@@ -808,6 +871,7 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 	qs->attr.revision = devm_kasprintf(&pdev->dev, GFP_KERNEL, "%u.%u",
 					   SOCINFO_MAJOR(le32_to_cpu(info->ver)),
 					   SOCINFO_MINOR(le32_to_cpu(info->ver)));
+	qs->attr.custom_attr_group = &qcom_socinfo_custom_group;
 	if (!qs->attr.soc_id || !qs->attr.revision)
 		return -ENOMEM;
 

@@ -2726,8 +2726,13 @@ static void dpu_encoder_frame_done_timeout(struct timer_list *t)
 
 	DPU_ERROR_ENC_RATELIMITED(dpu_enc, "frame done timeout\n");
 
-	if (atomic_inc_return(&dpu_enc->frame_done_timeout_cnt) == 1)
-		msm_disp_snapshot_state(drm_enc->dev);
+	/*
+	 * Do not invoke msm_disp_snapshot_state() here on SM8150: dumping all
+	 * MDSS/DSI/DP blocks from softirq/workqueue can touch unclocked blocks
+	 * and trigger a fatal NOC bus fault (05c6:900e crashdump). Let the
+	 * encoder error event recover the frame cleanly instead.
+	 */
+	atomic_inc(&dpu_enc->frame_done_timeout_cnt);
 
 	event = DPU_ENCODER_FRAME_EVENT_ERROR;
 	trace_dpu_enc_frame_done_timeout(DRMID(drm_enc), event);

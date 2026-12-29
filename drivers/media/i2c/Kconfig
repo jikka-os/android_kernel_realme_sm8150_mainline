@@ -215,6 +215,15 @@ config VIDEO_IMX319
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx319.
 
+config VIDEO_JIKKA_CAM_SENSORS
+	tristate "JikkaOS Realme X2 Pro multi-sensor driver (IMX471/S5K3M5SX/S5KGW1)"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	help
+	  V4L2 subdev driver for IMX471, S5K3M5SX, and S5KGW1 on SM8150.
+
 config VIDEO_IMX334
 	tristate "Sony IMX334 sensor support"
 	depends on OF_GPIO

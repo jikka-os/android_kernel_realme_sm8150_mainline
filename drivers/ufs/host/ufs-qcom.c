@@ -472,12 +472,7 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
 
 static u32 ufs_qcom_get_hs_gear(struct ufs_hba *hba)
 {
-	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-
-	if (host->hw_ver.major >= 0x4)
-		return UFS_QCOM_MAX_GEAR(ufshcd_readl(hba, REG_UFS_PARAM0));
-
-	/* Default is HS-G3 */
+	/* Cap SM8150 UFS 3.0 to HS-G3 to avoid HS-G4 QMP PHY DL CRC error storms */
 	return UFS_HS_G3;
 }
 
@@ -736,8 +731,14 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	if (status == PRE_CHANGE)
 		return 0;
 
-	if (!ufs_qcom_is_link_active(hba))
-		ufs_qcom_disable_lane_clks(host);
+	/*
+	 * Keep SM8150 UFS link + ICE active across s2idle so UFS_PHY_GDSC and
+	 * ICE do not collapse and trigger an Asynchronous SError on resume.
+	 */
+	if (ufs_qcom_is_link_active(hba))
+		return 0;
+
+	ufs_qcom_disable_lane_clks(host);
 
 
 	/* reset the connected UFS device during power down */
@@ -752,9 +753,20 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err;
 
+	if (ufs_qcom_is_link_active(hba))
+		return 0;
+
 	err = ufs_qcom_enable_lane_clks(host);
 	if (err)
 		return err;
+
+	/*
+	 * If link was powered off, ufshcd_reset_and_restore() will re-enable
+	 * HCE and run ufs_qcom_ice_enable() after UFS_PHY_GDSC/clocks are up.
+	 * Polling ICE BIST before HCE causes an Asynchronous SError on SM8150.
+	 */
+	if (ufs_qcom_is_link_off(hba))
+		return 0;
 
 	return ufs_qcom_ice_resume(host);
 }
@@ -1121,8 +1133,11 @@ static void ufs_qcom_set_caps(struct ufs_hba *hba)
 	hba->caps |= UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_WB_WITH_CLK_SCALING;
 	hba->caps |= UFSHCD_CAP_AUTO_BKOPS_SUSPEND;
 	hba->caps |= UFSHCD_CAP_WB_EN;
-	hba->caps |= UFSHCD_CAP_AGGR_POWER_COLLAPSE;
-	hba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
+	/*
+	 * Disable aggressive runtime power collapse on SM8150: collapsing
+	 * UFS_PHY_GDSC during runtime autosuspend triggers an Asynchronous
+	 * SError in qcom_ice_wait_bist_status() on runtime resume.
+	 */
 
 	ufs_qcom_set_host_caps(hba);
 }
@@ -1166,21 +1181,26 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 			if (!ufs_qcom_is_link_active(hba)) {
 				/* disable device ref_clk */
 				ufs_qcom_dev_ref_clk_ctrl(host, false);
-			}
-
-			err = phy_power_off(phy);
-			if (err) {
-				dev_err(hba->dev, "phy power off failed, ret=%d\n", err);
-				return err;
+				if (host->phy_powered_on) {
+					err = phy_power_off(phy);
+					if (err) {
+						dev_err(hba->dev, "phy power off failed, ret=%d\n", err);
+						return err;
+					}
+					host->phy_powered_on = false;
+				}
 			}
 		}
 		break;
 	case POST_CHANGE:
 		if (on) {
-			err = phy_power_on(phy);
-			if (err) {
-				dev_err(hba->dev, "phy power on failed, ret = %d\n", err);
-				return err;
+			if (!host->phy_powered_on) {
+				err = phy_power_on(phy);
+				if (err) {
+					dev_err(hba->dev, "phy power on failed, ret = %d\n", err);
+					return err;
+				}
+				host->phy_powered_on = true;
 			}
 
 			/* enable the device ref clock for HS mode*/
@@ -1353,6 +1373,8 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	if (drvdata && drvdata->no_phy_retention)
 		hba->spm_lvl = UFS_PM_LVL_5;
+	else
+		hba->spm_lvl = UFS_PM_LVL_0;
 
 	return 0;
 
@@ -1367,7 +1389,10 @@ static void ufs_qcom_exit(struct ufs_hba *hba)
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
 	ufs_qcom_disable_lane_clks(host);
-	phy_power_off(host->generic_phy);
+	if (host->phy_powered_on) {
+		phy_power_off(host->generic_phy);
+		host->phy_powered_on = false;
+	}
 	phy_exit(host->generic_phy);
 }
 

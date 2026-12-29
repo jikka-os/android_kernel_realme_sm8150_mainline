@@ -15,6 +15,9 @@
 #include <linux/uaccess.h>
 #include <linux/io.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#if IS_ENABLED(CONFIG_UIO)
+#include <linux/uio_driver.h>
+#endif
 
 #define QCOM_RMTFS_MEM_DEV_MAX	(MINORMASK + 1)
 #define NUM_MAX_VMIDS		2
@@ -32,6 +35,9 @@ struct qcom_rmtfs_mem {
 	unsigned int client_id;
 
 	u64 perms;
+#if IS_ENABLED(CONFIG_UIO)
+	struct uio_info *uio;
+#endif
 };
 
 static ssize_t qcom_rmtfs_mem_show(struct device *dev,
@@ -159,6 +165,26 @@ static const struct file_operations qcom_rmtfs_mem_fops = {
 	.mmap = qcom_rmtfs_mem_mmap,
 };
 
+#if IS_ENABLED(CONFIG_UIO)
+static int qcom_rmtfs_uio_mmap(struct uio_info *info, struct vm_area_struct *vma)
+{
+	struct uio_mem *mem;
+
+	if (vma->vm_pgoff >= MAX_UIO_MAPS)
+		return -EINVAL;
+
+	mem = info->mem + vma->vm_pgoff;
+	if (!mem->size || (vma->vm_end - vma->vm_start > mem->size))
+		return -EINVAL;
+
+	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	return remap_pfn_range(vma, vma->vm_start,
+			       mem->addr >> PAGE_SHIFT,
+			       vma->vm_end - vma->vm_start,
+			       vma->vm_page_prot);
+}
+#endif
+
 static void qcom_rmtfs_mem_release_device(struct device *dev)
 {
 	struct qcom_rmtfs_mem *rmtfs_mem = container_of(dev,
@@ -280,6 +306,35 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 
 	dev_set_drvdata(&pdev->dev, rmtfs_mem);
 
+#if IS_ENABLED(CONFIG_UIO)
+	{
+		const char *uio_name;
+
+		if (!of_property_read_string(node, "qcom,uio-name", &uio_name)) {
+			struct uio_info *info;
+
+			info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
+			if (info) {
+				info->name = uio_name;
+				info->version = "1.0";
+				info->mmap = qcom_rmtfs_uio_mmap;
+				info->mem[0].addr = rmtfs_mem->addr;
+				info->mem[0].size = rmtfs_mem->size;
+				info->mem[0].memtype = UIO_MEM_PHYS;
+				ret = uio_register_device(&pdev->dev, info);
+				if (ret == 0) {
+					rmtfs_mem->uio = info;
+					dev_info(&pdev->dev, "registered UIO '%s' at %pa size %pa\n",
+						 uio_name, &rmtfs_mem->addr, &rmtfs_mem->size);
+				} else {
+					dev_warn(&pdev->dev, "failed to register UIO '%s': %d\n",
+						 uio_name, ret);
+				}
+			}
+		}
+	}
+#endif
+
 	return 0;
 
 remove_cdev:
@@ -294,6 +349,11 @@ static void qcom_rmtfs_mem_remove(struct platform_device *pdev)
 {
 	struct qcom_rmtfs_mem *rmtfs_mem = dev_get_drvdata(&pdev->dev);
 	struct qcom_scm_vmperm perm;
+
+#if IS_ENABLED(CONFIG_UIO)
+	if (rmtfs_mem->uio)
+		uio_unregister_device(rmtfs_mem->uio);
+#endif
 
 	if (rmtfs_mem->perms) {
 		perm.vmid = QCOM_SCM_VMID_HLOS;

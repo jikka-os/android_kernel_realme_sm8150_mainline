@@ -37,6 +37,8 @@ enum {
 };
 
 #define PM8008_PERIPH_0_BASE	0x900
+#define PM8008_MISC_CHIP_ENABLE	(PM8008_PERIPH_0_BASE + 0x50)
+#define PM8008_CHIP_ENABLE_BIT	BIT(0)
 #define PM8008_PERIPH_1_BASE	0x2400
 #define PM8008_PERIPH_2_BASE	0xc000
 #define PM8008_PERIPH_3_BASE	0xc100
@@ -230,6 +232,17 @@ static int pm8008_probe(struct i2c_client *client)
 	 * for a millisecond for now anyway.
 	 */
 	usleep_range(1000, 2000);
+
+	/* Ensure PM8008 MISC chip enable bit is set (required on SM8150) */
+	ret = regmap_update_bits(regmap, PM8008_MISC_CHIP_ENABLE,
+				 PM8008_CHIP_ENABLE_BIT, PM8008_CHIP_ENABLE_BIT);
+	if (ret)
+		dev_warn(dev, "failed to set MISC_CHIP_ENABLE: %d\n", ret);
+
+	/* Allow regulator-only operation when no IRQ line is wired in DT */
+	if (client->irq <= 0)
+		return devm_mfd_add_devices(dev, PLATFORM_DEVID_AUTO,
+					    &pm8008_cells[0], 1, NULL, 0, NULL);
 
 	name = devm_kasprintf(dev, GFP_KERNEL, "%pOF-internal", dev->of_node);
 	if (!name)

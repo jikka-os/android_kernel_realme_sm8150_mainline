@@ -14,6 +14,7 @@
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/list.h>
@@ -3039,6 +3040,8 @@ static int dwc3_gadget_stop(struct usb_gadget *g)
 
 	if (dwc->sys_wakeup)
 		device_wakeup_disable(dwc->sysdev);
+	if (dwc->gadget_ws)
+		__pm_relax(dwc->gadget_ws);
 
 	spin_lock_irqsave(&dwc->lock, flags);
 	dwc->gadget_driver	= NULL;
@@ -3939,6 +3942,8 @@ static void dwc3_disconnect_gadget(struct dwc3 *dwc)
 
 static void dwc3_suspend_gadget(struct dwc3 *dwc)
 {
+	if (dwc->gadget_ws)
+		__pm_relax(dwc->gadget_ws);
 	if (dwc->async_callbacks && dwc->gadget_driver->suspend) {
 		spin_unlock(&dwc->lock);
 		dwc->gadget_driver->suspend(dwc->gadget);
@@ -3948,6 +3953,8 @@ static void dwc3_suspend_gadget(struct dwc3 *dwc)
 
 static void dwc3_resume_gadget(struct dwc3 *dwc)
 {
+	if (dwc->gadget_ws)
+		__pm_stay_awake(dwc->gadget_ws);
 	if (dwc->async_callbacks && dwc->gadget_driver->resume) {
 		spin_unlock(&dwc->lock);
 		dwc->gadget_driver->resume(dwc->gadget);
@@ -4072,6 +4079,8 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 	dwc3_gadget_dctl_write_safe(dwc, reg);
 
 	dwc->connected = false;
+	if (dwc->gadget_ws)
+		__pm_relax(dwc->gadget_ws);
 
 	dwc3_disconnect_gadget(dwc);
 
@@ -4306,6 +4315,9 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 		return;
 	}
 
+	if (dwc->gadget_ws)
+		__pm_stay_awake(dwc->gadget_ws);
+
 	/*
 	 * Configure PHY via GUSB3PIPECTLn if required.
 	 *
@@ -4318,6 +4330,8 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 static void dwc3_gadget_wakeup_interrupt(struct dwc3 *dwc, unsigned int evtinfo)
 {
 	dwc->suspended = false;
+	if (dwc->gadget_ws)
+		__pm_stay_awake(dwc->gadget_ws);
 
 	/*
 	 * TODO take core out of low power mode when that's
@@ -4788,6 +4802,8 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	if (dwc->sys_wakeup)
 		device_wakeup_disable(dwc->sysdev);
 
+	dwc->gadget_ws = wakeup_source_register(dwc->dev, "dwc3_gadget_active");
+
 	return 0;
 
 err5:
@@ -4816,6 +4832,9 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 {
 	if (!dwc->gadget)
 		return;
+
+	wakeup_source_unregister(dwc->gadget_ws);
+	dwc->gadget_ws = NULL;
 
 	dwc3_enable_susphy(dwc, false);
 	usb_del_gadget(dwc->gadget);

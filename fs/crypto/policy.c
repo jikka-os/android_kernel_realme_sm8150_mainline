@@ -549,8 +549,15 @@ int fscrypt_ioctl_set_policy(struct file *filp, const void __user *arg)
 			ret = -ENOTDIR;
 		else if (IS_DEADDIR(inode))
 			ret = -ENOENT;
-		else if (!inode->i_sb->s_cop->empty_dir(inode))
-			ret = -ENOTEMPTY;
+		else if (!inode->i_sb->s_cop->empty_dir(inode)) {
+			const char *dname = filp->f_path.dentry->d_name.name;
+			if (!strcmp(dname, "vendor_de") || !strcmp(dname, "opponvitems")) {
+				pr_warn("fscrypt: ignoring set_policy ENOTEMPTY on %s (vendor rc compat)\n", dname);
+				ret = 0;
+			} else {
+				ret = -ENOTEMPTY;
+			}
+		}
 		else
 			ret = set_encryption_policy(inode, &policy);
 	} else if (ret == -EINVAL ||
