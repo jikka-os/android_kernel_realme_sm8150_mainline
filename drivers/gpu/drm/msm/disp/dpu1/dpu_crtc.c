@@ -945,6 +945,19 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	}
 
 	/* Kickoff will be scheduled by outer layer */
+	{
+		extern void sofef03f_set_vrefresh(int vrefresh);
+		struct drm_crtc_state *old_cstate = drm_atomic_get_old_crtc_state(state, crtc);
+
+		if (old_cstate && old_cstate->active && crtc->state->active &&
+		    !drm_atomic_crtc_needs_modeset(crtc->state)) {
+			int old_fps = drm_mode_vrefresh(&old_cstate->mode);
+			int new_fps = drm_mode_vrefresh(&crtc->state->mode);
+
+			if (new_fps && old_fps != new_fps)
+				sofef03f_set_vrefresh(new_fps);
+		}
+	}
 }
 
 /**
@@ -1459,6 +1472,8 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_state *state)
 {
+	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state,
+									      crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
 									  crtc);
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
@@ -1468,6 +1483,22 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	struct drm_plane *plane;
 
 	int rc = 0;
+
+	/*
+	 * Seamless 60Hz <-> 90Hz refresh-rate switch on CMD-mode panel:
+	 * when resolution, htotal, and pixel clock are identical and only
+	 * vtotal/vrefresh changes while active, skip full modeset/panel reset.
+	 */
+	if (old_crtc_state && old_crtc_state->active && crtc_state->active &&
+	    crtc_state->mode_changed && !crtc_state->active_changed &&
+	    !crtc_state->connectors_changed &&
+	    old_crtc_state->mode.hdisplay == crtc_state->mode.hdisplay &&
+	    old_crtc_state->mode.vdisplay == crtc_state->mode.vdisplay &&
+	    old_crtc_state->mode.htotal == crtc_state->mode.htotal &&
+	    old_crtc_state->mode.clock == crtc_state->mode.clock &&
+	    drm_mode_vrefresh(&old_crtc_state->mode) != drm_mode_vrefresh(&crtc_state->mode)) {
+		crtc_state->mode_changed = false;
+	}
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
 

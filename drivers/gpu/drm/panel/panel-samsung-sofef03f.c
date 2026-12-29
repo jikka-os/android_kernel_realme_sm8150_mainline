@@ -37,6 +37,7 @@ struct samsung_sofef03f {
 	struct mutex lock;
 	bool prepared;
 	bool enabled;
+	int cur_vrefresh;
 	unsigned int hbm_mode;
 	unsigned int dimlayer_hbm;
 	unsigned int notify_fppress;
@@ -110,7 +111,9 @@ static int sofef03f_on(struct samsung_sofef03f *ctx)
 	struct mipi_dsi_device *dsi = ctx->dsi;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 	u8 pps_cmd[1 + sizeof(struct drm_dsc_picture_parameter_set)];
-	bool is_90hz = ctx->mode && drm_mode_vrefresh(ctx->mode) == 90;
+	bool is_90hz = (ctx->cur_vrefresh == 90) ||
+		       (ctx->cur_vrefresh == 0 && (!ctx->mode || drm_mode_vrefresh(ctx->mode) == 90));
+	ctx->cur_vrefresh = is_90hz ? 90 : 60;
 
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
@@ -352,8 +355,8 @@ static int sofef03f_unprepare(struct drm_panel *panel)
 
 static const struct drm_display_mode sofef03f_modes[] = {
 	{
-		/* 60 Hz native mode (single mode avoids non-seamless FOD/unlock panel resets) */
-		.clock = (1080 + 32 + 16 + 16) * (2400 + 12 + 4 + 12) * 60 / 1000,
+		/* 90 Hz native mode (preferred) — same pixel clock as 60 Hz for seamless switching */
+		.clock = (1080 + 32 + 16 + 16) * (2400 + 12 + 4 + 12) * 90 / 1000,
 		.hdisplay = 1080,
 		.hsync_start = 1080 + 32,
 		.hsync_end = 1080 + 32 + 16,
@@ -366,7 +369,60 @@ static const struct drm_display_mode sofef03f_modes[] = {
 		.height_mm = 152,
 		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 	},
+	{
+		/* 60 Hz seamless mode — identical pixel clock (vtotal=3642 = 2428 * 3/2) */
+		.clock = (1080 + 32 + 16 + 16) * (2400 + 12 + 4 + 12) * 90 / 1000,
+		.hdisplay = 1080,
+		.hsync_start = 1080 + 32,
+		.hsync_end = 1080 + 32 + 16,
+		.htotal = 1080 + 32 + 16 + 16,
+		.vdisplay = 2400,
+		.vsync_start = 2400 + 1226,
+		.vsync_end = 2400 + 1226 + 4,
+		.vtotal = 2400 + 1226 + 4 + 12,
+		.width_mm = 68,
+		.height_mm = 152,
+		.type = DRM_MODE_TYPE_DRIVER,
+	},
 };
+
+void sofef03f_set_vrefresh(int vrefresh);
+void sofef03f_set_vrefresh(int vrefresh)
+{
+	struct samsung_sofef03f *ctx = g_sofef03f_ctx;
+	struct mipi_dsi_multi_context dsi_ctx;
+	int target = (vrefresh >= 75) ? 90 : 60;
+
+	if (!ctx)
+		return;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->cur_vrefresh == target) {
+		mutex_unlock(&ctx->lock);
+		return;
+	}
+	ctx->cur_vrefresh = target;
+	if (!ctx->prepared || !ctx->enabled) {
+		mutex_unlock(&ctx->lock);
+		return;
+	}
+	dsi_ctx.dsi = ctx->dsi;
+	dsi_ctx.accum_err = 0;
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+	if (target == 90)
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x01);
+	else
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+	if (dsi_ctx.accum_err)
+		dev_err(&ctx->dsi->dev, "sofef03f: seamless %dHz switch failed: %d\n",
+			target, dsi_ctx.accum_err);
+	else
+		dev_info(&ctx->dsi->dev, "sofef03f: seamless switch -> %dHz OK\n", target);
+	mutex_unlock(&ctx->lock);
+}
+EXPORT_SYMBOL_GPL(sofef03f_set_vrefresh);
 
 static int sofef03f_get_modes(struct drm_panel *panel,
 			      struct drm_connector *connector)
