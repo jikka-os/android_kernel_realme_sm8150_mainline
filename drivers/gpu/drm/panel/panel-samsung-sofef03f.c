@@ -196,10 +196,10 @@ static int sofef03f_on(struct samsung_sofef03f *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x55, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0x00, 0x00);
 
-	/* Refresh rate select: 0x00 = 60Hz, 0x01 = 90Hz */
+	/* Refresh rate select: 0x00 = 60Hz, 0x10 = 90Hz */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
 	if (is_90hz)
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x01);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x10);
 	else
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
@@ -411,7 +411,7 @@ void sofef03f_set_vrefresh(int vrefresh)
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
 	if (target == 90)
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x01);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x10);
 	else
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
