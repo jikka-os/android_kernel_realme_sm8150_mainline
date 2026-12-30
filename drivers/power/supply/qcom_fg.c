@@ -166,10 +166,31 @@ static ssize_t mmi_charging_enable_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(mmi_charging_enable);
 
+static int jikka_voocchg_ing;
+static struct power_supply *jikka_fg_batt_psy;
+
+void jikka_set_voocchg_ing(int val)
+{
+	jikka_voocchg_ing = val ? 1 : 0;
+	if (jikka_fg_batt_psy)
+		power_supply_changed(jikka_fg_batt_psy);
+}
+EXPORT_SYMBOL_GPL(jikka_set_voocchg_ing);
+
+static ssize_t voocchg_ing_show(struct device *dev,
+				struct device_attribute *attr,
+				char *buf)
+{
+	jikka_fg_batt_psy = dev_get_drvdata(dev);
+	return sysfs_emit(buf, "%d\n", jikka_voocchg_ing);
+}
+static DEVICE_ATTR_RO(voocchg_ing);
+
 static struct attribute *qcom_fg_extra_attrs[] = {
 	&dev_attr_cycle_count.attr,
 	&dev_attr_cool_down.attr,
 	&dev_attr_mmi_charging_enable.attr,
+	&dev_attr_voocchg_ing.attr,
 	NULL,
 };
 

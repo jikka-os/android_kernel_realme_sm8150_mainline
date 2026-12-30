@@ -958,6 +958,13 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 				sofef03f_set_vrefresh(new_fps);
 		}
 	}
+
+	/* Live measured FPS counter for RealmeParts FPSInfoService */
+	{
+		extern void jikka_fps_record_frame(void);
+		if (crtc->state && crtc->state->active)
+			jikka_fps_record_frame();
+	}
 }
 
 /**

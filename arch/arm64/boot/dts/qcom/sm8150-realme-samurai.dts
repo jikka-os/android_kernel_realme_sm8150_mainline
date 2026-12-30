@@ -705,6 +705,16 @@
 		monitored-battery = <&battery>;
 		status = "disabled";
 	};
+
+	vooc_mcu: stm8s-fastcg@26 {
+		compatible = "oplus,stm8s-supervooc";
+		reg = <0x26>;
+		switch1-gpios = <&tlmm 59 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 131 GPIO_ACTIVE_HIGH>;
+		clock-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+		data-gpios = <&tlmm 93 GPIO_ACTIVE_HIGH>;
+		status = "okay";
+	};
 };
 
 &pm8150_gpios {

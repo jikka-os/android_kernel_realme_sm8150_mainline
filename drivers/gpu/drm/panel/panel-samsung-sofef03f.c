@@ -37,6 +37,7 @@ struct samsung_sofef03f {
 	struct mutex lock;
 	bool prepared;
 	bool enabled;
+	bool first_boot_done;
 	int cur_vrefresh;
 	unsigned int hbm_mode;
 	unsigned int dimlayer_hbm;
@@ -302,6 +303,15 @@ static int sofef03f_prepare(struct drm_panel *panel)
 	if (ctx->vci_gpio) {
 		gpiod_set_value_cansleep(ctx->vci_gpio, 1);
 		usleep_range(5000, 6000);
+	}
+
+	if (!ctx->first_boot_done) {
+		struct mipi_dsi_multi_context off_ctx = { .dsi = ctx->dsi };
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+		mipi_dsi_dcs_write_seq_multi(&off_ctx, 0x51, 0x00, 0x00);
+		mipi_dsi_dcs_set_display_off_multi(&off_ctx);
+		mipi_dsi_msleep(&off_ctx, 25);
+		ctx->first_boot_done = true;
 	}
 
 	sofef03f_reset(ctx);
@@ -866,7 +876,7 @@ static int sofef03f_probe(struct mipi_dsi_device *dsi)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to get regulators\n");
 
-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset-gpios\n");
