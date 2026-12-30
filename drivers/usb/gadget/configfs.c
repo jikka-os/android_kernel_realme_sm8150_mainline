@@ -9,8 +9,89 @@
 #include <linux/usb/func_utils.h>
 #include <linux/usb/gadget_configfs.h>
 #include <linux/usb/webusb.h>
+#include <linux/workqueue.h>
 #include "configfs.h"
 #include "u_os_desc.h"
+
+/* Android UsbDeviceManager UEVENT & /sys/class/android_usb/android0/state bridge */
+static struct class *android_usb_class;
+static struct device *android_usb_dev;
+static DEFINE_SPINLOCK(android_usb_lock);
+static bool android_usb_connected;
+static bool android_usb_sw_connected;
+static bool android_usb_configured;
+static bool android_usb_sw_configured;
+
+static void android_usb_work_fn(struct work_struct *w)
+{
+	char *disconnected[2] = { "USB_STATE=DISCONNECTED", NULL };
+	char *connected[2]    = { "USB_STATE=CONNECTED", NULL };
+	char *configured[2]   = { "USB_STATE=CONFIGURED", NULL };
+	char **uevent_envp = NULL;
+	unsigned long flags;
+
+	if (!android_usb_dev)
+		return;
+
+	spin_lock_irqsave(&android_usb_lock, flags);
+	if (android_usb_connected != android_usb_sw_connected) {
+		uevent_envp = android_usb_connected ? connected : disconnected;
+		android_usb_sw_connected = android_usb_connected;
+	} else if (android_usb_configured != android_usb_sw_configured) {
+		if (android_usb_configured)
+			uevent_envp = configured;
+		android_usb_sw_configured = android_usb_configured;
+	}
+	spin_unlock_irqrestore(&android_usb_lock, flags);
+
+	if (uevent_envp) {
+		kobject_uevent_env(&android_usb_dev->kobj, KOBJ_CHANGE, uevent_envp);
+		/* If both connected and configured changed together, queue follow-up */
+		spin_lock_irqsave(&android_usb_lock, flags);
+		if (android_usb_connected != android_usb_sw_connected ||
+		    (android_usb_configured && !android_usb_sw_configured)) {
+			spin_unlock_irqrestore(&android_usb_lock, flags);
+			schedule_work(w);
+			return;
+		}
+		spin_unlock_irqrestore(&android_usb_lock, flags);
+	}
+}
+static DECLARE_WORK(android_usb_work, android_usb_work_fn);
+
+static void android_usb_set_state(bool connected, bool configured)
+{
+	unsigned long flags;
+	bool changed = false;
+
+	spin_lock_irqsave(&android_usb_lock, flags);
+	if (android_usb_connected != connected || android_usb_configured != configured) {
+		android_usb_connected = connected;
+		android_usb_configured = configured;
+		changed = true;
+	}
+	spin_unlock_irqrestore(&android_usb_lock, flags);
+
+	if (changed && android_usb_dev)
+		schedule_work(&android_usb_work);
+}
+
+static ssize_t state_show(struct device *pdev, struct device_attribute *attr,
+			  char *buf)
+{
+	const char *state = "DISCONNECTED";
+	unsigned long flags;
+
+	spin_lock_irqsave(&android_usb_lock, flags);
+	if (android_usb_configured)
+		state = "CONFIGURED";
+	else if (android_usb_connected)
+		state = "CONNECTED";
+	spin_unlock_irqrestore(&android_usb_lock, flags);
+
+	return sysfs_emit(buf, "%s\n", state);
+}
+static DEVICE_ATTR_RO(state);
 
 static int check_user_usb_string(const char *name,
 		struct usb_gadget_strings *stringtab_dev)
@@ -1832,6 +1913,8 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
 	struct gadget_info		*gi;
 	unsigned long flags;
 
+	android_usb_set_state(false, false);
+
 	/* the gi->lock is hold by the caller */
 
 	cdev = get_gadget_data(gadget);
@@ -1874,6 +1957,17 @@ static int configfs_composite_setup(struct usb_gadget *gadget,
 	}
 
 	ret = composite_setup(gadget, ctrl);
+	if (ret >= 0) {
+		if ((ctrl->bRequestType & USB_TYPE_MASK) == USB_TYPE_STANDARD &&
+		    ctrl->bRequest == USB_REQ_SET_CONFIGURATION) {
+			if (le16_to_cpu(ctrl->wValue) != 0)
+				android_usb_set_state(true, true);
+			else
+				android_usb_set_state(true, false);
+		} else if (!android_usb_connected) {
+			android_usb_set_state(true, android_usb_configured);
+		}
+	}
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 	return ret;
 }
@@ -1883,6 +1977,8 @@ static void configfs_composite_disconnect(struct usb_gadget *gadget)
 	struct usb_composite_dev *cdev;
 	struct gadget_info *gi;
 	unsigned long flags;
+
+	android_usb_set_state(false, false);
 
 	cdev = get_gadget_data(gadget);
 	if (!cdev)
@@ -2096,12 +2192,37 @@ static int __init gadget_cfs_init(void)
 	config_group_init(&gadget_subsys.su_group);
 
 	ret = configfs_register_subsystem(&gadget_subsys);
+	if (!ret) {
+		android_usb_class = class_create("android_usb");
+		if (!IS_ERR(android_usb_class)) {
+			android_usb_dev = device_create(android_usb_class, NULL,
+							MKDEV(0, 0), NULL, "android0");
+			if (!IS_ERR(android_usb_dev)) {
+				if (device_create_file(android_usb_dev, &dev_attr_state))
+					pr_warn("android_usb: failed to create state sysfs\n");
+			} else {
+				android_usb_dev = NULL;
+			}
+		} else {
+			android_usb_class = NULL;
+		}
+	}
 	return ret;
 }
 module_init(gadget_cfs_init);
 
 static void __exit gadget_cfs_exit(void)
 {
+	cancel_work_sync(&android_usb_work);
+	if (android_usb_dev) {
+		device_remove_file(android_usb_dev, &dev_attr_state);
+		device_destroy(android_usb_class, MKDEV(0, 0));
+		android_usb_dev = NULL;
+	}
+	if (android_usb_class) {
+		class_destroy(android_usb_class);
+		android_usb_class = NULL;
+	}
 	configfs_unregister_subsystem(&gadget_subsys);
 }
 module_exit(gadget_cfs_exit);
