@@ -12,6 +12,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/fs.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
@@ -256,14 +257,27 @@ static bool vooc_is_usb_online(void)
 static bool vooc_is_pc_usb_active(void)
 {
 	struct net_device *ndev;
-	bool carrier = false;
+	struct file *f;
+	char buf[32] = { 0 };
+	loff_t pos = 0;
+	bool configured = false;
 
 	ndev = dev_get_by_name(&init_net, "usb0");
 	if (ndev) {
-		carrier = netif_carrier_ok(ndev);
+		configured = netif_carrier_ok(ndev);
 		dev_put(ndev);
+		if (configured)
+			return true;
 	}
-	return carrier;
+
+	f = filp_open("/sys/class/udc/a600000.dwc3/state", O_RDONLY, 0);
+	if (!IS_ERR(f)) {
+		if (kernel_read(f, buf, sizeof(buf) - 1, &pos) > 0 &&
+		    !strncmp(buf, "configured", 10))
+			configured = true;
+		filp_close(f, NULL);
+	}
+	return configured;
 }
 
 static int vooc_compute_current_step(int temp, int soc)
