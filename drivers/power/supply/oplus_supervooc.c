@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Mainline Linux 6.17 Oplus/Realme SuperVOOC (50W) STM8S MCU + DA9313 Driver
- * for Realme X2 Pro (RMX1931 / samurai / SM8150)
+ * Mainline Linux 6.17 Oplus/Realme SuperVOOC (50W) STM8S MCU + DA9313 +
+ * TI BQ28Z610 2S Dual-Cell Fuel Gauge Driver for Realme X2 Pro (RMX1931/samurai)
  *
- * Implements the 2-wire GPIO protocol (clock=tlmm92, data=tlmm93, reset=tlmm131,
- * switch1=tlmm59) with factory-flashed STM8S VOOC MCU + DA9313 2:1 divider,
- * strict battery thermal/SOC safety limits, 25s watchdog, and PC-USB protection.
+ * - Owns /sys/class/power_supply/battery backed by the real BQ28Z610@55 2S gauge
+ *   (true 0-100% SOC, cell voltage, current, battery NTC temp, cycle count)
+ * - Exports RealmeParts/Framework sysfs: cool_down, mmi_charging_enable, voocchg_ing
+ * - Implements STM8S 2-wire GPIO protocol (clock=tlmm92, data=tlmm93, reset=tlmm131,
+ *   switch1=tlmm59) + DA9313@68 2:1 charge pump with PC-USB protection,
+ *   thermal/SOC throttling (12C-43C, <=90%), and 25s watchdog.
  */
 
 #include <linux/delay.h>
@@ -17,7 +20,6 @@
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/of.h>
-#include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/workqueue.h>
 #include <net/net_namespace.h>
@@ -36,6 +38,15 @@
 #define DA9313_REG04				0x04
 #define DA9313_PVC_MODE_AUTO			BIT(1)
 
+#define BQ28Z610_I2C_ADDR			0x55
+#define BQ28Z610_REG_TEMP			0x06
+#define BQ28Z610_REG_VOLT			0x08
+#define BQ28Z610_REG_RM				0x10
+#define BQ28Z610_REG_FCC			0x12
+#define BQ28Z610_REG_AI				0x14
+#define BQ28Z610_REG_CC				0x2a
+#define BQ28Z610_REG_SOC			0x2c
+
 #define VOOC_LOW_TEMP_TENTH_C			120	/* 12.0 C */
 #define VOOC_HIGH_TEMP_TENTH_C			430	/* 43.0 C */
 #define VOOC_LOW_SOC				1
@@ -44,11 +55,11 @@
 #define VOOC_WATCHDOG_MS			25000
 #define VOOC_HANDSHAKE_TIMEOUT_MS		6000
 
-extern void jikka_set_voocchg_ing(int val);
-
 struct oplus_svooc {
 	struct i2c_client *client;
 	struct device *dev;
+	struct power_supply *batt_psy;
+
 	struct gpio_desc *switch1_gpio;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *clock_gpio;
@@ -60,6 +71,20 @@ struct oplus_svooc {
 	struct delayed_work wdt_work;
 	struct delayed_work handshake_work;
 
+	/* Cached real BQ28Z610 2S gauge telemetry */
+	int batt_soc;		/* 0..100 % */
+	int batt_volt_uv;	/* per-cell uV (pack_mv / 2 * 1000) */
+	int batt_curr_ua;	/* uA */
+	int batt_temp_tc;	/* 0.1 C */
+	int batt_rm_uah;	/* remaining uAh (2x single-cell equivalent) */
+	int batt_fcc_uah;	/* full charge uAh (2x single-cell equivalent) */
+	int batt_cc;		/* cycle count */
+
+	/* RealmeParts compat knobs */
+	int cool_down;
+	int mmi_charging_enable;
+
+	/* SuperVOOC state */
 	bool vooc_enabled;
 	bool usb_online_prev;
 	bool probe_attempted;
@@ -72,6 +97,44 @@ struct oplus_svooc {
 	int last_ret_info;
 	int last_cmd;
 };
+
+static int bq28z610_read_u16(struct oplus_svooc *v, u8 reg, u16 *out)
+{
+	struct i2c_adapter *adap = v->client->adapter;
+	u8 buf[2] = { 0, 0 };
+	struct i2c_msg msgs[2] = {
+		{ .addr = BQ28Z610_I2C_ADDR, .flags = 0, .len = 1, .buf = &reg },
+		{ .addr = BQ28Z610_I2C_ADDR, .flags = I2C_M_RD, .len = 2, .buf = buf },
+	};
+
+	if (i2c_transfer(adap, msgs, 2) != 2)
+		return -EIO;
+	*out = (u16)buf[0] | ((u16)buf[1] << 8);
+	return 0;
+}
+
+static bool bq28z610_refresh_locked(struct oplus_svooc *v)
+{
+	u16 temp_k = 0, volt = 0, rm = 0, fcc = 0, ai = 0, cc = 0, soc = 0;
+	int prev_soc = v->batt_soc;
+
+	if (bq28z610_read_u16(v, BQ28Z610_REG_SOC, &soc) == 0 && soc <= 100)
+		v->batt_soc = soc;
+	if (bq28z610_read_u16(v, BQ28Z610_REG_VOLT, &volt) == 0 && volt > 5000)
+		v->batt_volt_uv = ((int)volt / 2) * 1000;
+	if (bq28z610_read_u16(v, BQ28Z610_REG_TEMP, &temp_k) == 0 && temp_k > 2000)
+		v->batt_temp_tc = (int)temp_k - 2731;
+	if (bq28z610_read_u16(v, BQ28Z610_REG_AI, &ai) == 0)
+		v->batt_curr_ua = -(int)(s16)ai * 1000;
+	if (bq28z610_read_u16(v, BQ28Z610_REG_RM, &rm) == 0)
+		v->batt_rm_uah = (int)rm * 2000;
+	if (bq28z610_read_u16(v, BQ28Z610_REG_FCC, &fcc) == 0 && fcc > 0)
+		v->batt_fcc_uah = (int)fcc * 2000;
+	if (bq28z610_read_u16(v, BQ28Z610_REG_CC, &cc) == 0)
+		v->batt_cc = cc;
+
+	return v->batt_soc != prev_soc;
+}
 
 static void vooc_set_clock_active(struct oplus_svooc *v)
 {
@@ -175,20 +238,6 @@ static void da9313_init_auto_mode(struct oplus_svooc *v)
 		dev_info(v->dev, "da9313@68 REG04=0x%02x (PVC_MODE_AUTO)\n", val);
 }
 
-static int vooc_get_batt_prop(enum power_supply_property psp, int fallback)
-{
-	struct power_supply *psy = power_supply_get_by_name("battery");
-	union power_supply_propval val;
-	int ret = fallback;
-
-	if (!psy)
-		return fallback;
-	if (power_supply_get_property(psy, psp, &val) == 0)
-		ret = val.intval;
-	power_supply_put(psy);
-	return ret;
-}
-
 static bool vooc_is_usb_online(void)
 {
 	struct power_supply *psy;
@@ -200,9 +249,8 @@ static bool vooc_is_usb_online(void)
 		if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val) == 0)
 			online = (val.intval != 0);
 		power_supply_put(psy);
-		return online;
 	}
-	return vooc_get_batt_prop(POWER_SUPPLY_PROP_STATUS, 0) == POWER_SUPPLY_STATUS_CHARGING;
+	return online;
 }
 
 static bool vooc_is_pc_usb_active(void)
@@ -246,6 +294,8 @@ static int vooc_compute_current_step(int temp, int soc)
 
 static void vooc_stop_fastchg_locked(struct oplus_svooc *v, const char *reason)
 {
+	bool was_ing = v->fastchg_ing;
+
 	if (v->fastchg_started || v->fastchg_ing || v->switch_active)
 		dev_info(v->dev, "SuperVOOC stop (%s)\n", reason);
 
@@ -253,13 +303,14 @@ static void vooc_stop_fastchg_locked(struct oplus_svooc *v, const char *reason)
 	v->fastchg_ing = false;
 	v->expect_adapter_model = false;
 	v->adapter_model = 0;
-	jikka_set_voocchg_ing(0);
 	vooc_set_switch_mode(v, false);
 	vooc_reset_sleep(v);
 	vooc_set_clock_sleep(v);
 	vooc_set_data_sleep(v);
 	cancel_delayed_work(&v->wdt_work);
 	cancel_delayed_work(&v->handshake_work);
+	if (was_ing && v->batt_psy)
+		power_supply_changed(v->batt_psy);
 }
 
 static void vooc_wdt_work_fn(struct work_struct *work)
@@ -290,6 +341,7 @@ static irqreturn_t vooc_data_irq_thread(int irq, void *dev_id)
 	int i, data = 0, ret_info = 0x02;
 	int temp, soc;
 	bool need_stop = false;
+	bool notify_psy = false;
 	const char *stop_reason = NULL;
 
 	usleep_range(2000, 2200);
@@ -318,8 +370,8 @@ static irqreturn_t vooc_data_irq_thread(int irq, void *dev_id)
 	}
 
 	v->last_cmd = data;
-	temp = vooc_get_batt_prop(POWER_SUPPLY_PROP_TEMP, 250);
-	soc = vooc_get_batt_prop(POWER_SUPPLY_PROP_CAPACITY, 50);
+	temp = v->batt_temp_tc;
+	soc = v->batt_soc;
 
 	if (v->expect_adapter_model) {
 		v->adapter_model = data;
@@ -352,14 +404,19 @@ static irqreturn_t vooc_data_irq_thread(int irq, void *dev_id)
 		v->expect_adapter_model = true;
 		ret_info = 0x02;
 	} else if (data == VOOC_NOTIFY_ALLOW_READING_IIC) {
+		/* STM8S releases I2C bus here: read fresh BQ28Z610 telemetry */
+		bq28z610_refresh_locked(v);
+		temp = v->batt_temp_tc;
+		soc = v->batt_soc;
+		if (!v->fastchg_ing)
+			notify_psy = true;
 		v->fastchg_ing = true;
-		jikka_set_voocchg_ing(1);
 		mod_delayed_work(system_wq, &v->wdt_work,
 				 msecs_to_jiffies(VOOC_WATCHDOG_MS));
 		ret_info = vooc_compute_current_step(temp, soc);
 		v->last_ret_info = ret_info;
-		dev_info(v->dev, "SuperVOOC ACTIVE: temp=%d soc=%d step=0x%x model=0x%02x\n",
-			 temp, soc, ret_info, v->adapter_model);
+		dev_info(v->dev, "SuperVOOC ACTIVE: temp=%d soc=%d volt=%duV curr=%duA step=0x%x model=0x%02x\n",
+			 temp, soc, v->batt_volt_uv, v->batt_curr_ua, ret_info, v->adapter_model);
 	} else if (data == VOOC_NOTIFY_NORMAL_TEMP_FULL) {
 		need_stop = true;
 		stop_reason = "normal temp full";
@@ -376,7 +433,6 @@ static irqreturn_t vooc_data_irq_thread(int irq, void *dev_id)
 		need_stop = true;
 		stop_reason = "fast absent";
 	} else {
-		dev_dbg(v->dev, "VOOC unhandled cmd 0x%02x\n", data);
 		ret_info = 0x02;
 	}
 
@@ -387,13 +443,16 @@ static irqreturn_t vooc_data_irq_thread(int irq, void *dev_id)
 
 	enable_irq(v->data_irq);
 	mutex_unlock(&v->lock);
+
+	if (notify_psy && v->batt_psy)
+		power_supply_changed(v->batt_psy);
 	return IRQ_HANDLED;
 }
 
 static void vooc_start_probe_locked(struct oplus_svooc *v)
 {
-	int temp = vooc_get_batt_prop(POWER_SUPPLY_PROP_TEMP, 250);
-	int soc = vooc_get_batt_prop(POWER_SUPPLY_PROP_CAPACITY, 50);
+	int temp = v->batt_temp_tc;
+	int soc = v->batt_soc;
 
 	if (temp < VOOC_LOW_TEMP_TENTH_C || temp >= VOOC_HIGH_TEMP_TENTH_C ||
 	    soc < VOOC_LOW_SOC || soc > VOOC_HIGH_SOC) {
@@ -418,8 +477,16 @@ static void vooc_poll_work_fn(struct work_struct *work)
 					     struct oplus_svooc, poll_work);
 	bool online = vooc_is_usb_online();
 	bool pc_usb = vooc_is_pc_usb_active();
+	bool changed = false;
 
 	mutex_lock(&v->lock);
+	/* Only read BQ28Z610 on I2C when STM8S is NOT holding the I2C bus */
+	if (!v->fastchg_started)
+		changed |= bq28z610_refresh_locked(v);
+
+	if (online != v->usb_online_prev)
+		changed = true;
+
 	if (!online) {
 		if (v->usb_online_prev || v->fastchg_started || v->switch_active)
 			vooc_stop_fastchg_locked(v, "USB unplugged");
@@ -438,8 +505,163 @@ static void vooc_poll_work_fn(struct work_struct *work)
 	v->usb_online_prev = online;
 	mutex_unlock(&v->lock);
 
+	if (changed && v->batt_psy)
+		power_supply_changed(v->batt_psy);
+
 	schedule_delayed_work(&v->poll_work, msecs_to_jiffies(3000));
 }
+
+/* /sys/class/power_supply/battery properties backed by BQ28Z610 */
+static enum power_supply_property batt_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
+	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
+};
+
+static int batt_get_prop(struct power_supply *psy,
+			 enum power_supply_property psp,
+			 union power_supply_propval *val)
+{
+	struct oplus_svooc *v = power_supply_get_drvdata(psy);
+	bool online = vooc_is_usb_online();
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_STATUS:
+		if (v->fastchg_ing || (online && v->batt_soc < 100))
+			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		else if (online && v->batt_soc >= 100)
+			val->intval = POWER_SUPPLY_STATUS_FULL;
+		else
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
+	case POWER_SUPPLY_PROP_PRESENT:
+		val->intval = 1;
+		return 0;
+	case POWER_SUPPLY_PROP_TECHNOLOGY:
+		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
+		return 0;
+	case POWER_SUPPLY_PROP_HEALTH:
+		if (v->batt_temp_tc >= 450)
+			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+		else if (v->batt_temp_tc <= 0)
+			val->intval = POWER_SUPPLY_HEALTH_COLD;
+		else
+			val->intval = POWER_SUPPLY_HEALTH_GOOD;
+		return 0;
+	case POWER_SUPPLY_PROP_CAPACITY:
+		val->intval = v->batt_soc;
+		return 0;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		val->intval = v->batt_volt_uv;
+		return 0;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
+		val->intval = 4430000;
+		return 0;
+	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
+		val->intval = 3400000;
+		return 0;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		val->intval = v->batt_curr_ua;
+		return 0;
+	case POWER_SUPPLY_PROP_TEMP:
+		val->intval = v->batt_temp_tc;
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_NOW:
+		val->intval = v->batt_rm_uah;
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = v->batt_fcc_uah;
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		val->intval = 4000000;
+		return 0;
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		val->intval = v->batt_cc;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static ssize_t cool_down_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct oplus_svooc *v = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", v->cool_down);
+}
+
+static ssize_t cool_down_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct oplus_svooc *v = power_supply_get_drvdata(psy);
+	int val;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+	v->cool_down = val;
+	return count;
+}
+static DEVICE_ATTR_RW(cool_down);
+
+static ssize_t mmi_charging_enable_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct oplus_svooc *v = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", v->mmi_charging_enable);
+}
+
+static ssize_t mmi_charging_enable_store(struct device *dev, struct device_attribute *attr,
+					 const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct oplus_svooc *v = power_supply_get_drvdata(psy);
+	int val;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+	v->mmi_charging_enable = val ? 1 : 0;
+	return count;
+}
+static DEVICE_ATTR_RW(mmi_charging_enable);
+
+static ssize_t voocchg_ing_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct oplus_svooc *v = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", v->fastchg_ing ? 1 : 0);
+}
+static DEVICE_ATTR_RO(voocchg_ing);
+
+static struct attribute *batt_extra_attrs[] = {
+	&dev_attr_cool_down.attr,
+	&dev_attr_mmi_charging_enable.attr,
+	&dev_attr_voocchg_ing.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(batt_extra);
+
+static const struct power_supply_desc batt_psy_desc = {
+	.name = "battery",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = batt_props,
+	.num_properties = ARRAY_SIZE(batt_props),
+	.get_property = batt_get_prop,
+};
 
 static ssize_t vooc_status_show(struct device *dev, struct device_attribute *attr,
 				char *buf)
@@ -447,10 +669,12 @@ static ssize_t vooc_status_show(struct device *dev, struct device_attribute *att
 	struct oplus_svooc *v = dev_get_drvdata(dev);
 
 	return sysfs_emit(buf,
-			  "enabled=%d online=%d pc_usb=%d switch=%d started=%d active=%d model=0x%02x step=0x%x last_cmd=0x%02x\n",
+			  "enabled=%d online=%d pc_usb=%d switch=%d started=%d active=%d model=0x%02x step=0x%x last_cmd=0x%02x soc=%d%% volt=%duV temp=%d.%dC\n",
 			  v->vooc_enabled, vooc_is_usb_online(), vooc_is_pc_usb_active(),
 			  v->switch_active, v->fastchg_started, v->fastchg_ing,
-			  v->adapter_model, v->last_ret_info, v->last_cmd);
+			  v->adapter_model, v->last_ret_info, v->last_cmd,
+			  v->batt_soc, v->batt_volt_uv,
+			  v->batt_temp_tc / 10, abs(v->batt_temp_tc % 10));
 }
 static DEVICE_ATTR_RO(vooc_status);
 
@@ -492,6 +716,7 @@ ATTRIBUTE_GROUPS(vooc);
 static int oplus_svooc_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
+	struct power_supply_config psy_cfg = {};
 	struct oplus_svooc *v;
 	int ret;
 
@@ -502,6 +727,11 @@ static int oplus_svooc_probe(struct i2c_client *client)
 	v->client = client;
 	v->dev = dev;
 	v->vooc_enabled = true;
+	v->mmi_charging_enable = 1;
+	v->batt_soc = 50;
+	v->batt_volt_uv = 4000000;
+	v->batt_temp_tc = 250;
+	v->batt_fcc_uah = 4000000;
 	mutex_init(&v->lock);
 	i2c_set_clientdata(client, v);
 
@@ -530,6 +760,19 @@ static int oplus_svooc_probe(struct i2c_client *client)
 	INIT_DELAYED_WORK(&v->handshake_work, vooc_handshake_timeout_fn);
 
 	da9313_init_auto_mode(v);
+	bq28z610_refresh_locked(v);
+	dev_info(dev, "bq28z610@55: soc=%d%% volt=%duV curr=%duA temp=%d.%dC rm=%duAh fcc=%duAh cc=%d\n",
+		 v->batt_soc, v->batt_volt_uv, v->batt_curr_ua,
+		 v->batt_temp_tc / 10, abs(v->batt_temp_tc % 10),
+		 v->batt_rm_uah, v->batt_fcc_uah, v->batt_cc);
+
+	psy_cfg.drv_data = v;
+	psy_cfg.attr_grp = batt_extra_groups;
+	v->batt_psy = devm_power_supply_register(dev, &batt_psy_desc, &psy_cfg);
+	if (IS_ERR(v->batt_psy)) {
+		dev_warn(dev, "battery psy register failed: %ld\n", PTR_ERR(v->batt_psy));
+		v->batt_psy = NULL;
+	}
 
 	ret = devm_request_threaded_irq(dev, v->data_irq, NULL,
 					vooc_data_irq_thread,
@@ -538,8 +781,8 @@ static int oplus_svooc_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "request_threaded_irq failed\n");
 
-	schedule_delayed_work(&v->poll_work, msecs_to_jiffies(4000));
-	dev_info(dev, "Oplus SuperVOOC 50W STM8S driver ready (irq=%d)\n", v->data_irq);
+	schedule_delayed_work(&v->poll_work, msecs_to_jiffies(3000));
+	dev_info(dev, "Oplus SuperVOOC 50W + BQ28Z610 driver ready (irq=%d)\n", v->data_irq);
 	return 0;
 }
 
@@ -573,5 +816,5 @@ static struct i2c_driver oplus_svooc_driver = {
 module_i2c_driver(oplus_svooc_driver);
 
 MODULE_AUTHOR("JikkaOS <jikka-os@github.com>");
-MODULE_DESCRIPTION("Mainline Oplus/Realme SuperVOOC 50W STM8S + DA9313 driver");
+MODULE_DESCRIPTION("Mainline Oplus/Realme SuperVOOC 50W + BQ28Z610 2S Fuel Gauge driver");
 MODULE_LICENSE("GPL");

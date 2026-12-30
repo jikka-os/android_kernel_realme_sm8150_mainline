@@ -804,7 +804,7 @@
 };
 
 &pm8150b_fg {
-	status = "okay";
+	status = "disabled";
 	monitored-battery = <&battery>;
 };
 
