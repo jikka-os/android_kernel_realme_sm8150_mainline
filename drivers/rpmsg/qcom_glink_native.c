@@ -1423,7 +1423,15 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
 
 	int ret;
 
+	if (glink->abort_tx)
+		return -ECANCELED;
+
 	mutex_lock(&channel->intent_req_lock);
+
+	if (glink->abort_tx) {
+		ret = -ECANCELED;
+		goto unlock;
+	}
 
 	WRITE_ONCE(channel->intent_req_result, -1);
 	WRITE_ONCE(channel->intent_received, false);
@@ -1445,9 +1453,11 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
 				 (READ_ONCE(channel->intent_req_result) > 0 &&
 				  READ_ONCE(channel->intent_received)) ||
 				 glink->abort_tx,
-				 10 * HZ);
+				 2 * HZ);
 	if (!ret) {
-		dev_err(glink->dev, "intent request timed out\n");
+		dev_err(glink->dev, "intent request timed out, aborting dead edge TX\n");
+		glink->abort_tx = true;
+		wake_up_all(&channel->intent_req_wq);
 		ret = -ETIMEDOUT;
 	} else if (glink->abort_tx) {
 		ret = -ECANCELED;
